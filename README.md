@@ -4,8 +4,7 @@
 
 # RUNE
 
-Лёгкий медиаплеер для Wayland на Rust.<br>
-SDL3 рисует, GStreamer играет. Без GTK и mpv.
+Лёгкий медиаплеер для Wayland на Rust.
 
 <img src="docs/play.png" width="720" alt="Воспроизведение видео в RUNE">
 
