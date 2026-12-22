@@ -68,6 +68,8 @@ pub struct Ui<'a> {
     popup: Popup,
     skip: Popup,
     queue_button: f32,
+    /// Screen pixels per layout unit. Text is rasterized at screen size.
+    scale: f32,
 }
 fn time(ms: u64) -> String {
     let s = ms / 1000;
@@ -122,6 +124,7 @@ impl<'a> Ui<'a> {
             mouse: (-1., -1.),
             drawn: (None, false),
             queue_button: 0.,
+            scale: 1.,
             popup: Popup::new(0.8),
             skip: Popup::new(0.),
         })
@@ -134,26 +137,29 @@ impl<'a> Ui<'a> {
         size: u32,
         color: Color,
     ) -> Result<()> {
-        let baseline = (y + size as f32 * 0.36).round();
+        let scale = self.scale;
+        let pixels = (size as f32 * scale).round() as u32;
+        let baseline = ((y + size as f32 * 0.36) * scale).round();
         for ch in s.chars() {
             if !ch.is_whitespace() {
-                if let std::collections::hash_map::Entry::Vacant(e) = self.glyphs.entry((ch, size))
+                if let std::collections::hash_map::Entry::Vacant(e) =
+                    self.glyphs.entry((ch, pixels))
                 {
-                    let (metrics, alpha) = self.font.rasterize(ch, size as f32);
+                    let (metrics, alpha) = self.font.rasterize(ch, pixels as f32);
                     if !alpha.is_empty() {
                         let mut texture = self.creator.create_texture_static(
                             PixelFormat::RGBA32,
                             metrics.width as u32,
                             metrics.height as u32,
                         )?;
-                        let pixels: Vec<_> =
+                        let rgba: Vec<_> =
                             alpha.into_iter().flat_map(|a| [255, 255, 255, a]).collect();
-                        texture.update(None, &pixels, metrics.width * 4)?;
+                        texture.update(None, &rgba, metrics.width * 4)?;
                         texture.set_blend_mode(BlendMode::Blend);
                         e.insert(Glyph { texture, metrics });
                     }
                 }
-                if let Some(g) = self.glyphs.get_mut(&(ch, size)) {
+                if let Some(g) = self.glyphs.get_mut(&(ch, pixels)) {
                     let m = g.metrics;
                     g.texture.set_color_mod(color.r, color.g, color.b);
                     g.texture.set_alpha_mod(color.a);
@@ -161,10 +167,10 @@ impl<'a> Ui<'a> {
                         &g.texture,
                         None,
                         FRect::new(
-                            x.round() + m.xmin as f32,
-                            baseline - m.ymin as f32 - m.height as f32,
-                            m.width as f32,
-                            m.height as f32,
+                            ((x * scale).round() + m.xmin as f32) / scale,
+                            (baseline - m.ymin as f32 - m.height as f32) / scale,
+                            m.width as f32 / scale,
+                            m.height as f32 / scale,
                         ),
                     )?;
                 }
@@ -292,7 +298,13 @@ impl<'a> Ui<'a> {
         c.present();
     }
     pub fn draw(&mut self, c: &mut WindowCanvas, p: &Player, frame: Option<&Frame>) -> Result<()> {
-        let (w, h) = c.output_size()?;
+        // Lay out in window units, the ones the mouse uses.
+        let (w, h) = c.window().size();
+        // SDL reports a failure as 0.
+        self.scale = Some(c.window().pixel_density())
+            .filter(|d| *d > 0.)
+            .unwrap_or(1.);
+        c.set_scale(self.scale, self.scale)?;
         let (w, h) = (w as f32, h as f32);
         let full = p.full && p.media.is_some();
         let show_bar = p.menu.is_some() || !full || self.bar_visible(h as u32, p.drag);
@@ -338,12 +350,23 @@ impl<'a> Ui<'a> {
             } else {
                 0.
             };
-            let ratio = ((w - inset) / f.w as f32).min((bottom - inset) / f.h as f32);
-            let (dw, dh) = (ratio * f.w as f32, ratio * f.h as f32);
-            c.copy(
+            let (fw, fh) = (f.w as f32, f.h as f32);
+            let (sw, sh) = if f.turn.sideways() {
+                (fh, fw)
+            } else {
+                (fw, fh)
+            };
+            let ratio = ((w - inset) / sw).min((bottom - inset) / sh);
+            // The turn is around the center, so give the size before it.
+            let (dw, dh) = (ratio * fw, ratio * fh);
+            c.copy_ex(
                 &f.texture,
-                FRect::new(0., 0., f.w as f32, f.h as f32),
+                FRect::new(0., 0., fw, fh),
                 FRect::new((w - dw) / 2., (bottom - dh) / 2., dw, dh),
+                f.turn.angle as f64,
+                None,
+                f.turn.flip,
+                false,
             )?;
         } else if !p.media.as_ref().is_some_and(|m| m.loading()) {
             let mid = (w / 2., bottom / 2.);

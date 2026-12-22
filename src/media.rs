@@ -2,8 +2,8 @@ use crate::Result;
 use gst::{ClockTime, MessageView, State, prelude::*};
 use gst_video::{VideoFrameRef, VideoInfo, prelude::*};
 use sdl3::{
-    pixels::PixelFormat,
     render::{Texture, TextureCreator},
+    sys::{pixels::*, properties::*, render::*},
     video::WindowContext,
 };
 use std::{path::Path, sync::mpsc};
@@ -46,10 +46,48 @@ pub struct Metadata {
     pub title: String,
     pub artist: String,
     pub album: String,
-    pub art: Option<tempfile::NamedTempFile>,
+}
+impl Metadata {
+    fn read(&mut self, tags: &gst::TagList) {
+        if let Some(t) = tags.get::<gst::tags::Title>() {
+            self.title = t.get().into();
+        }
+        if let Some(t) = tags.get::<gst::tags::Artist>() {
+            self.artist = t.get().into();
+        }
+        if let Some(t) = tags.get::<gst::tags::Album>() {
+            self.album = t.get().into();
+        }
+    }
+}
+/// How to show a picture: a clockwise angle, applied after a horizontal flip.
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+pub struct Turn {
+    pub angle: u16,
+    pub flip: bool,
+}
+impl Turn {
+    /// Read an `image-orientation` tag, such as `rotate-90` or `flip-rotate-90`.
+    fn parse(tag: &str) -> Self {
+        let flip = tag.starts_with("flip-");
+        let angle = tag
+            .rsplit('-')
+            .next()
+            .and_then(|a| a.parse().ok())
+            .filter(|a| [90, 180, 270].contains(a))
+            .unwrap_or(0);
+        Self { angle, flip }
+    }
+    pub fn sideways(self) -> bool {
+        self.angle % 180 == 90
+    }
 }
 pub struct Media {
-    pub tags: Metadata,
+    /// Tags of the whole file, and tags of its separate tracks.
+    file_tags: Metadata,
+    track_tags: Metadata,
+    pub art: Option<tempfile::NamedTempFile>,
+    turn: Turn,
     pub tracks: Vec<Track>,
     pub rate: f64,
     pub revision: u64,
@@ -120,7 +158,10 @@ impl Media {
         );
         let bus = player.bus().ok_or("Missing GStreamer bus")?;
         let media = Self {
-            tags: Metadata::default(),
+            file_tags: Metadata::default(),
+            track_tags: Metadata::default(),
+            art: None,
+            turn: Turn::default(),
             tracks: vec![],
             rate: 1.0,
             revision: 0,
@@ -162,7 +203,13 @@ impl Media {
         if !(0.5..=2.0).contains(&rate) {
             return Err("Rate outside 0.5–2.0".into());
         }
-        let target = ms.min(self.duration.saturating_sub(1));
+        // Streamed recordings do not store their duration, and GStreamer may
+        // report one that playback has already passed.
+        let target = if self.duration == 0 || self.position > self.duration {
+            ms
+        } else {
+            ms.min(self.duration - 1)
+        };
         self.player.seek(
             rate,
             gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE,
@@ -200,15 +247,40 @@ impl Media {
         }
         Ok(())
     }
+    /// Title, artist and album. OGG keeps them in the audio track, but in a
+    /// video the tags of a track describe only that track.
+    pub fn tags(&self) -> [&str; 3] {
+        let video = self.has_video || self.tracks.iter().any(|t| t.kind == gst::StreamType::VIDEO);
+        let (file, track) = (&self.file_tags, &self.track_tags);
+        [
+            (&file.title, &track.title),
+            (&file.artist, &track.artist),
+            (&file.album, &track.album),
+        ]
+        .map(|(file, track)| {
+            if file.is_empty() && !video {
+                track.as_str()
+            } else {
+                file.as_str()
+            }
+        })
+    }
+    /// Rotation of the video. Covers are shown as they are.
+    pub fn turn(&self) -> Turn {
+        if self.has_video {
+            self.turn
+        } else {
+            Turn::default()
+        }
+    }
     fn read_tags(&mut self, tags: gst::TagList) {
-        if let Some(t) = tags.get::<gst::tags::Title>() {
-            self.tags.title = t.get().into();
+        if tags.scope() == gst::TagScope::Global {
+            self.file_tags.read(&tags);
+        } else {
+            self.track_tags.read(&tags);
         }
-        if let Some(t) = tags.get::<gst::tags::Artist>() {
-            self.tags.artist = t.get().into();
-        }
-        if let Some(t) = tags.get::<gst::tags::Album>() {
-            self.tags.album = t.get().into();
+        if let Some(t) = tags.get::<gst::tags::ImageOrientation>() {
+            self.turn = Turn::parse(t.get());
         }
         self.revision += 1;
         if self.has_video || self.cover.is_some() {
@@ -240,7 +312,7 @@ impl Media {
                 .tempfile_in(dir)
                 && file.write_all(&data).is_ok()
             {
-                self.tags.art = Some(file);
+                self.art = Some(file);
             }
         }
         let (tx, rx) = mpsc::channel();
@@ -345,7 +417,7 @@ impl Drop for Media {
 fn decode_cover(image: &gst::Sample) -> Result<gst::Sample> {
     let pipeline = gst::parse::launch(concat!(
         "appsrc name=input ! decodebin ! videoconvert ! videoscale ! ",
-        "video/x-raw,format=I420,width=[1,1024],height=[1,1024] ! ",
+        "video/x-raw,format=I420,width=[1,1024],height=[1,1024],pixel-aspect-ratio=1/1 ! ",
         "appsink name=output sync=false max-buffers=1"
     ))?
     .downcast::<gst::Pipeline>()
@@ -376,12 +448,71 @@ pub struct Frame<'a> {
     pub texture: Texture<'a>,
     pub w: u32,
     pub h: u32,
+    pub turn: Turn,
+    space: SDL_Colorspace,
+}
+
+/// SDL assumes BT.601 unless told otherwise, while HD video uses BT.709.
+fn colorspace(info: &VideoInfo) -> SDL_Colorspace {
+    use gst_video::{VideoColorMatrix as M, VideoColorRange as R};
+    let color = info.colorimetry();
+    SDL_DEFINE_COLORSPACE(
+        SDL_COLOR_TYPE_YCBCR,
+        if color.range() == R::Range0_255 {
+            SDL_COLOR_RANGE_FULL
+        } else {
+            SDL_COLOR_RANGE_LIMITED
+        },
+        SDL_COLOR_PRIMARIES_BT709,
+        SDL_TRANSFER_CHARACTERISTICS_BT709,
+        match color.matrix() {
+            M::Bt709 => SDL_MATRIX_COEFFICIENTS_BT709,
+            M::Bt2020 => SDL_MATRIX_COEFFICIENTS_BT2020_NCL,
+            _ => SDL_MATRIX_COEFFICIENTS_BT601,
+        },
+        SDL_CHROMA_LOCATION_LEFT,
+    )
+}
+
+/// The safe wrapper cannot set a colorspace.
+fn yuv_texture(
+    creator: &TextureCreator<WindowContext>,
+    space: SDL_Colorspace,
+    (w, h): (u32, u32),
+) -> Result<Texture<'_>> {
+    // SAFETY: the renderer outlives `creator`, and the returned texture borrows
+    // `creator`. The properties are destroyed after their only use.
+    unsafe {
+        let props = SDL_CreateProperties();
+        for (name, value) in [
+            (SDL_PROP_TEXTURE_CREATE_COLORSPACE_NUMBER, space.0 as i64),
+            (
+                SDL_PROP_TEXTURE_CREATE_FORMAT_NUMBER,
+                SDL_PIXELFORMAT_IYUV.0 as i64,
+            ),
+            (
+                SDL_PROP_TEXTURE_CREATE_ACCESS_NUMBER,
+                SDL_TEXTUREACCESS_STREAMING.0 as i64,
+            ),
+            (SDL_PROP_TEXTURE_CREATE_WIDTH_NUMBER, w as i64),
+            (SDL_PROP_TEXTURE_CREATE_HEIGHT_NUMBER, h as i64),
+        ] {
+            SDL_SetNumberProperty(props, name, value);
+        }
+        let texture = SDL_CreateTextureWithProperties(creator.raw(), props);
+        SDL_DestroyProperties(props);
+        if texture.is_null() {
+            return Err(sdl3::get_error().into());
+        }
+        Ok(creator.raw_create_texture(texture))
+    }
 }
 
 pub fn upload<'a>(
     creator: &'a TextureCreator<WindowContext>,
     frame: &mut Option<Frame<'a>>,
     sample: gst::Sample,
+    turn: Turn,
 ) -> Result<()> {
     let info = VideoInfo::from_caps(sample.caps().ok_or("Missing video format")?)?;
     let data =
@@ -389,13 +520,21 @@ pub fn upload<'a>(
     let (w, h) = (info.width(), info.height());
     // SDL's planar texture API requires even dimensions. Crop padding when displaying.
     let (tw, th) = (w.next_multiple_of(2), h.next_multiple_of(2));
-    if frame.as_ref().is_none_or(|f| (f.w, f.h) != (w, h)) {
+    let space = colorspace(&info);
+    if frame
+        .as_ref()
+        .is_none_or(|f| (f.w, f.h, f.space) != (w, h, space))
+    {
         *frame = Some(Frame {
-            texture: creator.create_texture_streaming(PixelFormat::IYUV, tw, th)?,
+            texture: yuv_texture(creator, space, (tw, th))?,
             w,
             h,
+            turn,
+            space,
         });
     }
+    let frame = frame.as_mut().unwrap();
+    frame.turn = turn;
     let stride = data.plane_stride();
     let (y, u, v) = (
         data.plane_data(0)?,
@@ -411,15 +550,9 @@ pub fn upload<'a>(
     } else {
         y
     };
-    frame.as_mut().unwrap().texture.update_yuv(
-        None,
-        y,
-        pitch,
-        u,
-        stride[1] as usize,
-        v,
-        stride[2] as usize,
-    )?;
+    frame
+        .texture
+        .update_yuv(None, y, pitch, u, stride[1] as usize, v, stride[2] as usize)?;
     Ok(())
 }
 
@@ -464,6 +597,16 @@ fn switch_tracks() -> Result<()> {
     m.clock();
     assert!((500..750).contains(&(m.position - start)));
     Ok(())
+}
+
+#[test]
+fn orientation_tags() {
+    let turn = |angle, flip| Turn { angle, flip };
+    assert_eq!(Turn::parse("rotate-0"), turn(0, false));
+    assert_eq!(Turn::parse("rotate-90"), turn(90, false));
+    assert_eq!(Turn::parse("flip-rotate-0"), turn(0, true));
+    assert_eq!(Turn::parse("flip-rotate-90"), turn(90, true));
+    assert_eq!(Turn::parse("unknown"), Turn::default());
 }
 
 #[test]

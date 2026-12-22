@@ -10,6 +10,7 @@ use sdl3::{
     event::{Event, WindowEvent},
     keyboard::{Keycode as K, Mod},
     mouse::MouseButton,
+    video::FullscreenType,
 };
 use std::{
     path::PathBuf,
@@ -67,6 +68,8 @@ struct Player {
     mute: bool,
     full: bool,
     drag: bool,
+    /// The current file was reached by going back through the queue.
+    back: bool,
     error: String,
     serial: u64,
     stopped: bool,
@@ -119,7 +122,9 @@ impl Player {
         self.error = format!("! {e}");
         eprintln!("{}  {}", self.name(), self.error);
     }
-    fn load(&mut self, index: usize) {
+    fn load(&mut self, index: usize, back: bool) {
+        self.back = back;
+        self.drag = false;
         self.serial += 1;
         self.stopped = false;
         self.menu = None;
@@ -237,6 +242,27 @@ fn drop_queue() {
     );
 }
 
+/// Collect touchpad scrolling, which comes in fractions, into whole rows.
+fn wheel_rows(rest: &mut f32, delta: f32) -> isize {
+    if *rest * delta < 0. {
+        *rest = 0.;
+    }
+    *rest += delta;
+    let rows = rest.trunc();
+    *rest -= rows;
+    rows as isize
+}
+
+/// The file to try after a broken one: keep the direction, but turn around at
+/// the start of the queue.
+fn after_broken(index: usize, count: usize, back: bool) -> Option<(usize, bool)> {
+    if back && index > 0 {
+        Some((index - 1, true))
+    } else {
+        (index + 1 < count).then_some((index + 1, false))
+    }
+}
+
 fn progress_interval(duration: u64, width: u32) -> Duration {
     Duration::from_millis((duration / width.max(1) as u64).clamp(16, 100))
 }
@@ -251,7 +277,11 @@ fn main() -> Result<()> {
     let sdl = sdl3::init()?;
 
     let video = sdl.video()?;
-    let mut window = video.window("rune", 800, 558).resizable().build()?;
+    let mut window = video
+        .window("rune", 800, 558)
+        .resizable()
+        .high_pixel_density()
+        .build()?;
     window.set_minimum_size(480, 320)?;
     let mut canvas = window.into_canvas();
     let creator = canvas.texture_creator();
@@ -282,6 +312,13 @@ fn main() -> Result<()> {
     }
     let mut actions = vec![];
     let mut motion = Instant::now();
+    // The last press hit the picture, so the next one can complete a double click.
+    let mut pressed_screen = false;
+    let mut wheel = 0.;
+    let mut fullscreen = false;
+    // SDL keeps the screen awake from the start.
+    video.enable_screen_saver();
+    let mut awake = false;
     let mouse = sdl.mouse();
     let keyboard = sdl.keyboard();
     let mut drops = Drops::default();
@@ -348,11 +385,13 @@ fn main() -> Result<()> {
                 } if !repeat || matches!(k, K::Left | K::Right | K::Up | K::Down) => {
                     key(k, keymod, p.full)
                 }
+                // Sideways scrolling.
+                Event::MouseWheel { y: 0., .. } => None,
                 Event::MouseWheel { y, .. } if p.menu.is_some() => {
                     p.scroll = p
                         .scroll
                         .min(ui.max_scroll)
-                        .saturating_add_signed(-y.signum() as isize)
+                        .saturating_add_signed(wheel_rows(&mut wheel, -y))
                         .min(ui.max_scroll);
                     None
                 }
@@ -378,14 +417,21 @@ fn main() -> Result<()> {
                     ..
                 } => {
                     ui.mouse = (x, y);
-                    match ui.hit() {
+                    let hit = ui.hit();
+                    let same = pressed_screen;
+                    pressed_screen = hit == Some(Screen);
+                    match hit {
                         Some(Seek) => {
                             p.drag = true;
                             None
                         }
+                        // The first click chose a menu row or closed the menu.
+                        Some(Screen) if clicks == 2 && !same => None,
                         Some(Screen) if clicks == 2 => {
-                            if let Some(m) = &mut p.media {
-                                m.toggle()?;
+                            if let Some(m) = &mut p.media
+                                && let Err(e) = m.toggle()
+                            {
+                                p.fail(e);
                             }
                             Some(Full)
                         }
@@ -428,6 +474,7 @@ fn main() -> Result<()> {
                     } else {
                         Some(menu)
                     };
+                    wheel = 0.;
                     // Open the queue with the current file in view.
                     p.scroll = match menu {
                         crate::Menu::Queue => p.index.saturating_sub(3),
@@ -436,7 +483,7 @@ fn main() -> Result<()> {
                 }
                 Item(index) => {
                     p.menu = None;
-                    load = Some(index);
+                    load = Some((index, false));
                 }
                 Close => p.menu = None,
                 Track(index) => {
@@ -457,12 +504,13 @@ fn main() -> Result<()> {
                 }
                 Pause | Stop => {
                     if let Some(m) = &mut p.media {
-                        if !m.paused {
-                            m.toggle()?;
-                        }
+                        let paused = if m.paused { Ok(()) } else { m.toggle() };
                         if action == Stop {
                             p.stopped = true;
                             let _ = m.seek(0);
+                        }
+                        if let Err(e) = paused {
+                            p.fail(e);
                         }
                     }
                 }
@@ -471,12 +519,14 @@ fn main() -> Result<()> {
                 Full => {
                     p.menu = None;
                     motion = Instant::now();
-                    p.full = !p.full;
-                    canvas.window_mut().set_fullscreen(p.full)?;
+                    match canvas.window_mut().set_fullscreen(!p.full) {
+                        Ok(()) => p.full = !p.full,
+                        Err(e) => eprintln!("{e}"),
+                    }
                 }
                 Open => {
                     let sender = tx.clone();
-                    dialog::show_open_file_dialog(
+                    if let Err(e) = dialog::show_open_file_dialog(
                         &[],
                         None::<PathBuf>,
                         true,
@@ -488,19 +538,28 @@ fn main() -> Result<()> {
                             Err(dialog::DialogError::Canceled) => {}
                             Err(e) => eprintln!("{e}"),
                         }),
-                    )
-                    .map_err(|e| e.to_string())?;
+                    ) {
+                        eprintln!("{e}");
+                    }
                 }
                 Play | Screen | Resume => {
                     p.stopped = false;
                     if let Some(m) = &mut p.media {
-                        m.toggle()?;
+                        let ended = m.ended;
+                        if let Err(e) = m.toggle() {
+                            if ended {
+                                // Files without seeking replay from a fresh start.
+                                load = Some((p.index, false));
+                            } else {
+                                p.fail(e);
+                            }
+                        }
                     } else if !p.files.is_empty() {
-                        load = Some(p.index)
+                        load = Some((p.index, false))
                     }
                 }
-                Prev if !p.files.is_empty() => load = Some(p.index.saturating_sub(1)),
-                Next if p.index + 1 < p.files.len() => load = Some(p.index + 1),
+                Prev if !p.files.is_empty() => load = Some((p.index.saturating_sub(1), true)),
+                Next if p.index + 1 < p.files.len() => load = Some((p.index + 1, false)),
                 Volume(_) | Mute | Gain(_) => {
                     if let Gain(v) = action {
                         p.volume = v;
@@ -528,7 +587,7 @@ fn main() -> Result<()> {
                         } else if let Skip(delta) = action {
                             m.position.saturating_add_signed(delta)
                         } else {
-                            (ui::fraction(ui.mouse.0, canvas.output_size()?.0 as f32)
+                            (ui::fraction(ui.mouse.0, canvas.window().size().0 as f32)
                                 * m.duration as f64) as u64
                         };
                         let moved = t.min(m.duration) != m.position;
@@ -560,7 +619,7 @@ fn main() -> Result<()> {
                 std::thread::spawn(move || tx.send((scan, queue::expand(paths))));
             } else {
                 p.files = paths;
-                load = Some(0);
+                load = Some((0, false));
             }
         }
         for (id, paths) in found_rx.try_iter() {
@@ -570,21 +629,20 @@ fn main() -> Result<()> {
             }
             if !paths.is_empty() {
                 p.files = paths;
-                load = Some(0);
+                load = Some((0, false));
             } else if p.media.is_none() {
                 p.error = "! no media files found".into();
                 redraw = true;
             }
         }
         // One broken file must not stop the rest of the queue.
-        if load.is_none() && p.media.is_none() && !p.error.is_empty() && p.index + 1 < p.files.len()
-        {
-            load = Some(p.index + 1);
+        if load.is_none() && p.media.is_none() && !p.error.is_empty() {
+            load = after_broken(p.index, p.files.len(), p.back);
         }
-        if let Some(i) = load {
+        if let Some((i, back)) = load {
             interval = Duration::from_millis(16);
             frame = None;
-            p.load(i);
+            p.load(i, back);
             redraw = true;
         }
         if let Some(m) = &mut p.media {
@@ -594,7 +652,7 @@ fn main() -> Result<()> {
                 Ok(sample) => {
                     redraw |= ended != m.ended || revision != m.revision;
                     if let Some(sample) = sample {
-                        if let Err(e) = media::upload(&creator, &mut frame, sample) {
+                        if let Err(e) = media::upload(&creator, &mut frame, sample, m.turn()) {
                             p.fail(e);
                             frame = None;
                             redraw = true;
@@ -604,18 +662,18 @@ fn main() -> Result<()> {
                     }
                     if tick.elapsed() >= interval {
                         // Avoid repainting faster than the marker moves on long tracks.
-                        let (width, height) = canvas.output_size()?;
-                        interval = progress_interval(m.duration, width);
+                        interval = progress_interval(m.duration, canvas.output_size()?.0);
                         tick = Instant::now();
                         let prev = m.position;
                         m.clock();
                         clock_updated = true;
+                        let height = canvas.window().size().1;
                         redraw |= prev != m.position && (!p.full || ui.bar_visible(height, p.drag));
                     }
                     if m.ended && p.index + 1 < p.files.len() {
                         frame = None;
                         interval = Duration::from_millis(16);
-                        p.load(p.index + 1);
+                        p.load(p.index + 1, false);
                         redraw = true;
                     }
                 }
@@ -626,7 +684,26 @@ fn main() -> Result<()> {
                 }
             }
         }
-        let height = canvas.output_size()?.1;
+        if p.media.is_none() {
+            frame = None;
+        }
+        // The compositor can change fullscreen without asking the player.
+        let now = canvas.window().fullscreen_state() != FullscreenType::Off;
+        if now != fullscreen {
+            fullscreen = now;
+            redraw |= p.full != now;
+            p.full = now;
+        }
+        let watching = p.media.as_ref().is_some_and(|m| m.has_video && !m.paused);
+        if watching != awake {
+            awake = watching;
+            if awake {
+                video.disable_screen_saver();
+            } else {
+                video.enable_screen_saver();
+            }
+        }
+        let height = canvas.window().size().1;
         redraw |= ui.stale(height, p.drag);
         let visible = p.cursor_visible(motion.elapsed(), ui.bar_visible(height, p.drag));
         if mouse.is_cursor_showing() != visible {
@@ -665,7 +742,7 @@ fn playback() -> Result<()> {
     let start = Instant::now();
     loop {
         if let Some(sample) = m.poll()? {
-            media::upload(&creator, &mut frame, sample)?;
+            media::upload(&creator, &mut frame, sample, m.turn())?;
             m.clock();
             if m.position > 100 {
                 break;
@@ -680,7 +757,7 @@ fn playback() -> Result<()> {
     m.toggle()?;
     while !m.ended {
         if let Some(sample) = m.poll()? {
-            media::upload(&creator, &mut frame, sample)?;
+            media::upload(&creator, &mut frame, sample, m.turn())?;
         }
         assert!(start.elapsed() < Duration::from_secs(15), "No EOS");
         std::thread::sleep(Duration::from_millis(5));
@@ -759,6 +836,23 @@ fn skips_add_up() {
     p.skipped = Some((-5000, Instant::now() - Duration::from_secs(2)));
     p.add_skip(-5000);
     assert_eq!(sum(&p), -5000);
+}
+
+#[test]
+fn broken_files_keep_direction() {
+    assert_eq!(after_broken(1, 3, false), Some((2, false)));
+    assert_eq!(after_broken(1, 3, true), Some((0, true)));
+    assert_eq!(after_broken(0, 3, true), Some((1, false)));
+    assert_eq!(after_broken(2, 3, false), None);
+}
+
+#[test]
+fn touchpad_rows() {
+    let mut rest = 0.;
+    let rows: isize = (0..16).map(|_| wheel_rows(&mut rest, 0.25)).sum();
+    assert_eq!(rows, 4);
+    assert_eq!(wheel_rows(&mut rest, 0.75), 0);
+    assert_eq!(wheel_rows(&mut rest, -1.), -1);
 }
 
 #[test]

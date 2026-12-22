@@ -201,23 +201,23 @@ impl Bus {
                 self.track.replace(track);
                 meta.insert("mpris:length", (dur as i64 * 1000).to_variant());
                 let file = &p.files[p.index];
-                let t = &m.tags;
-                let title = if t.title.is_empty() {
+                let [title, artist, album] = m.tags();
+                let title = if title.is_empty() {
                     file.file_stem()
                         .unwrap_or_default()
                         .to_string_lossy()
                         .into_owned()
                 } else {
-                    t.title.clone()
+                    title.to_owned()
                 };
                 meta.insert("xesam:title", title.to_variant());
-                if !t.artist.is_empty() {
-                    meta.insert("xesam:artist", vec![&t.artist].to_variant());
+                if !artist.is_empty() {
+                    meta.insert("xesam:artist", vec![artist].to_variant());
                 }
-                if !t.album.is_empty() {
-                    meta.insert("xesam:album", t.album.to_variant());
+                if !album.is_empty() {
+                    meta.insert("xesam:album", album.to_variant());
                 }
-                if let Some(art) = &t.art
+                if let Some(art) = &m.art
                     && let Ok(uri) = glib::filename_to_uri(art.path(), None)
                 {
                     meta.insert("mpris:artUrl", uri.to_variant());
