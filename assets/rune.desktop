@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=RUNE
+GenericName=Media Player
+GenericName[ru]=Медиаплеер
+Comment=Play video and audio files
+Comment[ru]=Просмотр видео и аудио
+Exec=rune %F
+Icon=rune
+Terminal=false
+Categories=AudioVideo;Player;Video;Audio;
+StartupWMClass=rune

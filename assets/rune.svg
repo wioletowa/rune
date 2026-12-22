@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="128" height="128" viewBox="0 0 128 128">
+  <title>RUNE</title>
+  <defs>
+    <linearGradient id="side" x1="12" x2="116" y1="0" y2="0" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#a8692a"/>
+      <stop offset=".06" stop-color="#d59547"/>
+      <stop offset=".13" stop-color="#9c5f22"/>
+      <stop offset=".87" stop-color="#9c5f22"/>
+      <stop offset=".94" stop-color="#d59547"/>
+      <stop offset="1" stop-color="#a8692a"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="0" x2="0" y1="8" y2="108" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#ffdca0"/>
+      <stop offset="1" stop-color="#e7ad58"/>
+    </linearGradient>
+    <linearGradient id="face" x1="0" x2="0" y1="10" y2="106" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#2b211a"/>
+      <stop offset="1" stop-color="#443326"/>
+    </linearGradient>
+    <linearGradient id="glyph" x1="0" x2="0" y1="27" y2="87" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#ffd58c"/>
+      <stop offset="1" stop-color="#e9a749"/>
+    </linearGradient>
+    <!-- The rune raido (R); its bowl is a play triangle. -->
+    <path id="rune" d="M41 27h11v60H41zM57 27l31 19-31 19zM57 71l9-5.5L88 87H74z"/>
+  </defs>
+  <rect x="12" y="16" width="104" height="104" rx="13" fill="url(#side)"/>
+  <rect x="12" y="8" width="104" height="100" rx="13" fill="url(#rim)"/>
+  <rect x="14.5" y="10.5" width="99" height="95" rx="10.5" fill="url(#face)"/>
+  <g fill="#8a5420">
+    <use xlink:href="#rune" y="4"/>
+    <use xlink:href="#rune" y="3"/>
+    <use xlink:href="#rune" y="2"/>
+    <use xlink:href="#rune" y="1"/>
+  </g>
+  <use xlink:href="#rune" fill="url(#glyph)"/>
+</svg>
