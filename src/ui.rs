@@ -5,9 +5,53 @@ use sdl3::{
     render::{BlendMode, Texture, TextureCreator, WindowCanvas},
     video::WindowContext,
 };
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant},
+};
 
 const BAR: f32 = 108.;
+// Distance from the total time to the centers of the menu buttons.
+const RATE: f32 = 102.;
+const TRACKS: f32 = 28.;
+/// Fading popup: `shown` runs from 0 (hidden) to 1. `level` follows the volume,
+/// the skip popup keeps it at 0.
+struct Popup {
+    shown: f32,
+    level: f32,
+    tick: Instant,
+}
+impl Popup {
+    fn new(level: f32) -> Self {
+        Self {
+            shown: 0.,
+            level,
+            tick: Instant::now(),
+        }
+    }
+    /// Advance to the current time and return the eased opacity.
+    fn step(&mut self, open: bool, level: f32) -> f32 {
+        // The cap keeps the first step small after a pause between frames.
+        let dt = self.tick.elapsed().as_secs_f32().min(0.032);
+        self.tick = Instant::now();
+        self.advance(open, level, dt);
+        1. - (1. - self.shown).powi(3)
+    }
+    fn moving(&self, open: bool, level: f32) -> bool {
+        self.shown != open as u8 as f32 || (open && self.level != level)
+    }
+    fn advance(&mut self, open: bool, level: f32, dt: f32) {
+        self.shown = if open {
+            (self.shown + dt / 0.16).min(1.)
+        } else {
+            (self.shown - dt / 0.24).max(0.)
+        };
+        self.level += (level - self.level) * (1. - (-dt * 18.).exp());
+        if (level - self.level).abs() < 0.004 {
+            self.level = level;
+        }
+    }
+}
 struct Glyph<'a> {
     texture: Texture<'a>,
     metrics: fontdue::Metrics,
@@ -21,6 +65,9 @@ pub struct Ui<'a> {
     pub max_scroll: usize,
     pub mouse: (f32, f32),
     drawn: (Option<usize>, bool),
+    popup: Popup,
+    skip: Popup,
+    queue_button: f32,
 }
 fn time(ms: u64) -> String {
     let s = ms / 1000;
@@ -48,6 +95,7 @@ impl<'a> Ui<'a> {
             .or_else(|| {
                 [
                     "/usr/share/fonts/TTF/JetBrainsMono-Medium.ttf",
+                    "/run/host/fonts/TTF/JetBrainsMono-Medium.ttf",
                     "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
                     "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
                 ]
@@ -73,6 +121,9 @@ impl<'a> Ui<'a> {
             max_scroll: 0,
             mouse: (-1., -1.),
             drawn: (None, false),
+            queue_button: 0.,
+            popup: Popup::new(0.8),
+            skip: Popup::new(0.),
         })
     }
     fn text(
@@ -105,6 +156,7 @@ impl<'a> Ui<'a> {
                 if let Some(g) = self.glyphs.get_mut(&(ch, size)) {
                     let m = g.metrics;
                     g.texture.set_color_mod(color.r, color.g, color.b);
+                    g.texture.set_alpha_mod(color.a);
                     c.copy(
                         &g.texture,
                         None,
@@ -182,6 +234,59 @@ impl<'a> Ui<'a> {
     pub fn stale(&self, height: u32, drag: bool) -> bool {
         self.drawn != (self.hovered(), self.bar_visible(height, drag))
     }
+    pub fn animating(&self, p: &Player) -> bool {
+        !p.hover
+            && (self.popup.moving(p.volume_open(), p.gain() as f32)
+                || self.skip.moving(p.skip_open(), 0.))
+    }
+    pub fn frame_due(&self, p: &Player) -> bool {
+        self.animating(p) && self.popup.tick.elapsed() >= Duration::from_millis(14)
+    }
+    fn volume_popup(&mut self, c: &mut WindowCanvas, p: &Player, w: f32, mid: f32) -> Result<()> {
+        let ease = self.popup.step(p.volume_open(), p.gain() as f32);
+        if ease == 0. {
+            return Ok(());
+        }
+        let fade = |color, alpha| fade(color, alpha * ease);
+        let colors = self.theme.colors;
+        let r = FRect::new((w - 38. + (1. - ease) * 16.).round(), mid - 44., 24., 88.);
+        c.set_blend_mode(BlendMode::Blend);
+        rect(c, r, fade(colors.panel, 225.))?;
+        c.set_draw_color(fade(colors.line, 255.));
+        c.draw_rect(r)?;
+        let track = FRect::new(r.x + 10., r.y + 10., 4., 68.);
+        rect(c, track, fade(colors.line, 255.))?;
+        let filled = (self.popup.level.clamp(0., 1.) * track.h).round();
+        let top = track.y + track.h - filled;
+        rect(
+            c,
+            FRect::new(track.x, top, track.w, filled),
+            fade(colors.fill, 255.),
+        )?;
+        rect(
+            c,
+            FRect::new(track.x - 3., top - 2., 10., 5.),
+            fade(colors.accent, 255.),
+        )
+    }
+    fn skip_popup(&mut self, c: &mut WindowCanvas, p: &Player, w: f32, mid: f32) -> Result<()> {
+        let ease = self.skip.step(p.skip_open(), 0.);
+        let Some((sum, _)) = p.skipped.filter(|_| ease > 0.) else {
+            return Ok(());
+        };
+        let side = sum.signum() as f32;
+        let label = format!("{:+}", sum / 1000);
+        let width = label.len() as f32 * step(24) + 20.;
+        // Forward skips show on the right, backward skips on the left.
+        let x = (w / 2. + side * (w / 4. - (1. - ease) * 16.)).round();
+        let r = FRect::new((x - width / 2.).round(), mid - 20., width, 40.);
+        let colors = self.theme.colors;
+        c.set_blend_mode(BlendMode::Blend);
+        rect(c, r, fade(colors.panel, 225. * ease))?;
+        c.set_draw_color(fade(colors.line, 255. * ease));
+        c.draw_rect(r)?;
+        self.center(c, (x, mid), &label, 24, fade(colors.accent, 255. * ease))
+    }
     fn present(&mut self, c: &mut WindowCanvas, height: f32, drag: bool) {
         self.drawn = (self.hovered(), self.bar_visible(height as u32, drag));
         c.present();
@@ -240,7 +345,7 @@ impl<'a> Ui<'a> {
                 FRect::new(0., 0., f.w as f32, f.h as f32),
                 FRect::new((w - dw) / 2., (bottom - dh) / 2., dw, dh),
             )?;
-        } else {
+        } else if !p.media.as_ref().is_some_and(|m| m.loading()) {
             let mid = (w / 2., bottom / 2.);
             let logo = [
                 r" ____  _   _ _   _ _____ ",
@@ -268,7 +373,7 @@ impl<'a> Ui<'a> {
             } else if p.media.is_some() {
                 "[ audio ]"
             } else {
-                "drop files here"
+                "drop files or folders here"
             };
             let y = mid.1 + size as f32 * 3.;
             self.center(
@@ -288,6 +393,8 @@ impl<'a> Ui<'a> {
                 c.draw_rect(r)?;
             }
         }
+        self.volume_popup(c, p, w, (bottom / 2.).round())?;
+        self.skip_popup(c, p, w, (bottom / 2.).round())?;
         if show_bar {
             let y = h - BAR;
             rect(c, FRect::new(0., y, w, 108.), self.theme.colors.panel)?;
@@ -301,21 +408,34 @@ impl<'a> Ui<'a> {
                 pos = (fraction(self.mouse.0, w) * dur as f64) as u64;
             }
             self.text(c, (18., y + 24.), &time(pos), 22, self.theme.colors.accent)?;
-            let offset = if pos >= 3600000 { 134. } else { 96. };
+            let mut offset = if pos >= 3600000 { 134. } else { 96. };
+            if p.files.len() > 1 {
+                let label = format!("[{}/{}]", p.index + 1, p.files.len());
+                let half = (label.len() as f32 * step(17) + 14.) / 2.;
+                self.queue_button = offset + half - 7.;
+                self.button(
+                    c,
+                    (self.queue_button, y + 24.),
+                    &label,
+                    Action::Menu(crate::Menu::Queue),
+                    p.menu == Some(crate::Menu::Queue),
+                )?;
+                offset += half * 2.;
+            }
             let name = p.name();
-            let end = w - if dur >= 3600000 { 106. } else { 77. };
+            let end = time_left(w, dur);
             if let Some(m) = &p.media {
                 let label = rate_label(m.rate);
                 self.button(
                     c,
-                    (end - 102., y + 24.),
+                    (end - RATE, y + 24.),
                     &label,
                     Action::Menu(crate::Menu::Rate),
                     m.rate != 1.,
                 )?;
                 self.button(
                     c,
-                    (end - 28., y + 24.),
+                    (end - TRACKS, y + 24.),
                     "[CC]",
                     Action::Menu(crate::Menu::Tracks),
                     m.tracks
@@ -392,15 +512,27 @@ impl<'a> Ui<'a> {
             )?;
             self.button(c, (w - 32., row), "[ ]", Action::Full, false)?;
         }
-        if let (Some(menu), Some(m)) = (p.menu, &p.media) {
+        if let Some(menu) = p.menu {
             let mut rows = Vec::new();
-            match menu {
-                crate::Menu::Rate => {
+            let mut fit = ((h - BAR - 18.) / 27.).max(1.) as usize;
+            let mut first = 0;
+            match (menu, &p.media) {
+                (crate::Menu::Queue, _) => {
+                    fit = fit.min(12);
+                    // Build only the visible rows, a folder can hold thousands.
+                    first = p.scroll.min(p.files.len().saturating_sub(fit));
+                    for (i, file) in p.files.iter().enumerate().skip(first).take(fit) {
+                        let name = file.file_name().unwrap_or_default().to_string_lossy();
+                        rows.push((format!("{}. {name}", i + 1), Action::Item(i), i == p.index));
+                    }
+                }
+                (_, None) => {}
+                (crate::Menu::Rate, Some(m)) => {
                     for rate in [0.5, 0.75, 1., 1.25, 1.5, 1.75, 2.] {
                         rows.push((rate_label(rate), Action::Rate(rate), rate == m.rate));
                     }
                 }
-                crate::Menu::Tracks => {
+                (crate::Menu::Tracks, Some(m)) => {
                     use gst::StreamType as S;
                     for kind in [S::AUDIO, S::TEXT] {
                         let text = kind == S::TEXT;
@@ -433,14 +565,16 @@ impl<'a> Ui<'a> {
                     }
                 }
             }
-            let width = if menu == crate::Menu::Rate {
-                142.
-            } else {
-                338.
+            let end = time_left(w, p.media.as_ref().map_or(0, |m| m.duration));
+            let (width, button, total) = match menu {
+                crate::Menu::Rate => (142., end - RATE, rows.len()),
+                crate::Menu::Tracks => (338., end - TRACKS, rows.len()),
+                crate::Menu::Queue => (338., self.queue_button, p.files.len()),
             };
-            let x = w - width - 18.;
-            let count = rows.len().min(((h - BAR - 18.) / 27.).max(1.) as usize);
-            self.max_scroll = rows.len() - count;
+            // Center the menu above its button, but keep it inside the window.
+            let x = (button - width / 2.).round().min(w - width - 18.).max(18.);
+            let count = total.min(fit);
+            self.max_scroll = total - count;
             let y = h - BAR - 10. - count as f32 * 27.;
             self.hits.push((FRect::new(0., 0., w, h), Action::Close));
             rect(
@@ -449,7 +583,12 @@ impl<'a> Ui<'a> {
                 self.theme.colors.line,
             )?;
             let scroll = p.scroll.min(self.max_scroll);
-            for (i, (label, a, active)) in rows.into_iter().skip(scroll).take(count).enumerate() {
+            for (i, (label, a, active)) in rows
+                .into_iter()
+                .skip(scroll - first)
+                .take(count)
+                .enumerate()
+            {
                 let top = y + i as f32 * 27.;
                 let r = FRect::new(x, top, width, 27.);
                 let hover = contains(r, self.mouse);
@@ -501,6 +640,12 @@ impl<'a> Ui<'a> {
         Ok(())
     }
 }
+fn time_left(w: f32, duration: u64) -> f32 {
+    w - if duration >= 3600000 { 106. } else { 77. }
+}
+fn fade(color: Color, alpha: f32) -> Color {
+    Color::RGBA(color.r, color.g, color.b, alpha as u8)
+}
 fn rate_label(rate: f64) -> String {
     let s = format!("{rate:.2}");
     format!("[{}x]", s.strip_suffix('0').unwrap_or(&s))
@@ -525,4 +670,21 @@ fn timeline() {
     assert_eq!(fraction(300., 600.), 0.5);
     assert_eq!(fraction(-4., 600.), 0.);
     assert_eq!(clip("привет", 45., 15), "пр...");
+}
+#[test]
+fn volume_popup() {
+    let mut p = Popup::new(0.8);
+    assert!(!p.moving(false, 0.8));
+    assert!(p.moving(true, 0.5));
+    p.advance(true, 0.5, 0.016);
+    assert!(p.shown > 0. && p.shown < 1.);
+    assert!(p.level < 0.8 && p.level > 0.5);
+    for _ in 0..60 {
+        p.advance(true, 0.5, 0.016);
+    }
+    assert!(!p.moving(true, 0.5));
+    for _ in 0..60 {
+        p.advance(false, 0.5, 0.016);
+    }
+    assert!(!p.moving(false, 0.5));
 }

@@ -59,6 +59,7 @@ pub struct Media {
     sink: gst_app::AppSink,
     bus: gst::Bus,
     cover: Option<mpsc::Receiver<gst::Sample>>,
+    cover_pending: bool,
     pub has_video: bool,
     pub paused: bool,
     pub ended: bool,
@@ -66,9 +67,28 @@ pub struct Media {
     pub position: u64,
 }
 
+/// Convert the volume shown to the user into a sample multiplier. Hearing is
+/// not linear, so use the cubic scale of PulseAudio and PipeWire mixers.
+fn amplitude(volume: f64) -> f64 {
+    volume.powi(3)
+}
+
+/// Decode H.264 and HEVC in software when possible. NVDEC wakes the discrete
+/// GPU of a laptop, which delays the first frame by half a second. VA-API
+/// shows a green first frame in files with B-frames. Both remain as fallbacks.
+fn prefer_software() {
+    use gst::prelude::PluginFeatureExtManual;
+    for name in ["avdec_h264", "avdec_h265"] {
+        if let Some(decoder) = gst::ElementFactory::find(name) {
+            decoder.set_rank(gst::Rank::PRIMARY + 2);
+        }
+    }
+}
+
 impl Media {
     pub fn open(path: &Path, volume: f64) -> Result<Self> {
         gst::init()?;
+        prefer_software();
         if gst::ElementFactory::find("dav1ddec").is_none() {
             gstdav1d::plugin_register_static()?;
         }
@@ -86,7 +106,7 @@ impl Media {
         let player = gst::ElementFactory::make("playbin3")
             .property("uri", uri)
             .property("video-sink", &sink)
-            .property("volume", volume)
+            .property("volume", amplitude(volume))
             .build()?;
         if let Ok(filter) = gst::ElementFactory::make("scaletempo").build() {
             player.set_property("audio-filter", filter);
@@ -109,6 +129,7 @@ impl Media {
             sink,
             bus,
             cover: None,
+            cover_pending: false,
             has_video: false,
             paused: false,
             ended: false,
@@ -120,7 +141,7 @@ impl Media {
     }
 
     pub fn volume(&self, v: f64) {
-        self.player.set_property("volume", v);
+        self.player.set_property("volume", amplitude(v));
     }
     pub fn toggle(&mut self) -> Result<()> {
         if self.ended {
@@ -209,10 +230,14 @@ impl Media {
             } else {
                 ".jpg"
             };
+            // Widgets outside the Flatpak sandbox cannot read its /tmp.
+            let dir = std::env::var_os("XDG_CACHE_HOME")
+                .filter(|_| crate::sandboxed())
+                .map_or_else(std::env::temp_dir, Into::into);
             if let Ok(mut file) = tempfile::Builder::new()
                 .prefix("rune-")
                 .suffix(ext)
-                .tempfile()
+                .tempfile_in(dir)
                 && file.write_all(&data).is_ok()
             {
                 self.tags.art = Some(file);
@@ -220,6 +245,7 @@ impl Media {
         }
         let (tx, rx) = mpsc::channel();
         self.cover = Some(rx);
+        self.cover_pending = true;
         // Keep image decoding off the input thread. A track change drops the
         // receiver, so a late cover cannot overwrite the next track.
         std::thread::spawn(move || match decode_cover(&image) {
@@ -271,8 +297,30 @@ impl Media {
         if video.is_some() {
             self.has_video = true;
             self.cover = None;
+            self.cover_pending = false;
         }
-        Ok(video.or_else(|| self.cover.as_ref()?.try_recv().ok()))
+        if video.is_none()
+            && self.cover_pending
+            && let Some(cover) = &self.cover
+        {
+            match cover.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => {}
+                result => {
+                    self.cover_pending = false;
+                    self.revision += 1;
+                    return Ok(result.ok());
+                }
+            }
+        }
+        Ok(video)
+    }
+    /// Whether a first picture is still expected. Until the tracks are known,
+    /// the file may turn out to be a video.
+    pub fn loading(&self) -> bool {
+        !self.has_video
+            && (self.cover_pending
+                || self.tracks.is_empty()
+                || self.tracks.iter().any(|t| t.kind == gst::StreamType::VIDEO))
     }
     pub fn clock(&mut self) {
         if self.ended {
@@ -416,4 +464,11 @@ fn switch_tracks() -> Result<()> {
     m.clock();
     assert!((500..750).contains(&(m.position - start)));
     Ok(())
+}
+
+#[test]
+fn cubic_volume() {
+    assert_eq!(amplitude(0.), 0.);
+    assert_eq!(amplitude(0.5), 0.125);
+    assert_eq!(amplitude(1.), 1.);
 }

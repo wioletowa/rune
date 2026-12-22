@@ -1,5 +1,6 @@
 mod media;
 mod mpris;
+mod queue;
 mod theme;
 mod ui;
 mod wayland;
@@ -7,7 +8,7 @@ use media::Media;
 use sdl3::{
     dialog,
     event::{Event, WindowEvent},
-    keyboard::Keycode as K,
+    keyboard::{Keycode as K, Mod},
     mouse::MouseButton,
 };
 use std::{
@@ -15,6 +16,13 @@ use std::{
     sync::mpsc,
     time::{Duration, Instant},
 };
+
+/// Names the window, desktop entry, icon and Flatpak package.
+const APP_ID: &str = "io.github.wioletowa.rune";
+
+fn sandboxed() -> bool {
+    std::env::var_os("FLATPAK_ID").is_some()
+}
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -40,12 +48,14 @@ enum Action {
     Rate(f64),
     Track(Option<usize>),
     Menu(Menu),
+    Item(usize),
     Close,
 }
 #[derive(Clone, Copy, PartialEq)]
 enum Menu {
     Rate,
     Tracks,
+    Queue,
 }
 
 #[derive(Default)]
@@ -63,8 +73,27 @@ struct Player {
     hover: bool,
     menu: Option<Menu>,
     scroll: usize,
+    volume_changed: Option<Instant>,
+    /// Sum of recent skips in milliseconds, and when the last one happened.
+    skipped: Option<(i64, Instant)>,
 }
 impl Player {
+    fn skip_open(&self) -> bool {
+        self.skipped
+            .is_some_and(|(_, t)| t.elapsed() < Duration::from_millis(900))
+    }
+    /// Add up skips in one direction while the popup is open.
+    fn add_skip(&mut self, delta: i64) {
+        let sum = match self.skipped {
+            Some((sum, _)) if self.skip_open() && sum.signum() == delta.signum() => sum,
+            _ => 0,
+        };
+        self.skipped = Some((sum.saturating_add(delta), Instant::now()));
+    }
+    fn volume_open(&self) -> bool {
+        self.volume_changed
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(1100))
+    }
     fn cursor_visible(&self, idle: Duration, on_bar: bool) -> bool {
         !self.full
             || self.media.is_none()
@@ -77,12 +106,10 @@ impl Player {
         let Some(file) = self.files.get(self.index) else {
             return "rune".into();
         };
-        let name = file.file_name().unwrap_or_default().to_string_lossy();
-        if self.files.len() > 1 {
-            format!("[{}/{}] {}", self.index + 1, self.files.len(), name)
-        } else {
-            name.into_owned()
-        }
+        file.file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned()
     }
     fn gain(&self) -> f64 {
         if self.mute { 0. } else { self.volume }
@@ -96,6 +123,7 @@ impl Player {
         self.serial += 1;
         self.stopped = false;
         self.menu = None;
+        self.skipped = None;
         self.index = index;
         self.error.clear();
         self.media = None;
@@ -106,7 +134,15 @@ impl Player {
     }
 }
 
-fn key(k: K, full: bool) -> Option<Action> {
+fn volume_step(mods: Mod) -> f64 {
+    if mods.intersects(Mod::LSHIFTMOD | Mod::RSHIFTMOD) {
+        0.01
+    } else {
+        0.05
+    }
+}
+
+fn key(k: K, mods: Mod, full: bool) -> Option<Action> {
     use Action::*;
     Some(match k {
         K::Q => Quit,
@@ -117,6 +153,7 @@ fn key(k: K, full: bool) -> Option<Action> {
         K::MediaStop => Stop,
         K::C => Menu(crate::Menu::Tracks),
         K::R => Menu(crate::Menu::Rate),
+        K::L => Menu(crate::Menu::Queue),
         K::O => Open,
         K::M => Mute,
         K::F | K::F11 => Full,
@@ -124,8 +161,8 @@ fn key(k: K, full: bool) -> Option<Action> {
         K::P | K::MediaPreviousTrack => Prev,
         K::Left => Skip(-5000),
         K::Right => Skip(5000),
-        K::Up => Volume(0.05),
-        K::Down => Volume(-0.05),
+        K::Up => Volume(volume_step(mods)),
+        K::Down => Volume(-volume_step(mods)),
         _ => return None,
     })
 }
@@ -205,8 +242,8 @@ fn progress_interval(duration: u64, width: u32) -> Duration {
 }
 
 fn main() -> Result<()> {
-    // Desktops find the icon through rune.desktop, which must match this id.
-    sdl3::hint::set("SDL_APP_ID", "rune");
+    // Desktops find the icon through the desktop entry with this id.
+    sdl3::hint::set("SDL_APP_ID", APP_ID);
     sdl3::hint::set("SDL_VIDEO_WAYLAND_ALLOW_LIBDECOR", "0");
     if std::env::var_os("WAYLAND_DISPLAY").is_some() {
         sdl3::hint::set("SDL_VIDEO_DRIVER", "wayland");
@@ -226,6 +263,8 @@ fn main() -> Result<()> {
     };
     let (tx, rx) = mpsc::channel::<Vec<PathBuf>>();
     tx.send(std::env::args_os().skip(1).map(PathBuf::from).collect())?;
+    let (found_tx, found_rx) = mpsc::channel::<(u64, Vec<PathBuf>)>();
+    let mut scan = 0;
     let mut native = wayland::Receiver::new(&video, tx.clone());
     if native.is_some() {
         for t in [
@@ -244,6 +283,7 @@ fn main() -> Result<()> {
     let mut actions = vec![];
     let mut motion = Instant::now();
     let mouse = sdl.mouse();
+    let keyboard = sdl.keyboard();
     let mut drops = Drops::default();
     let mut frame = None;
     let mut tick = Instant::now();
@@ -252,6 +292,8 @@ fn main() -> Result<()> {
     loop {
         let wait = if redraw {
             0
+        } else if ui.animating(&p) {
+            6
         } else if p.media.as_ref().is_some_and(|m| !m.paused) {
             interval
                 .saturating_sub(tick.elapsed())
@@ -300,17 +342,23 @@ fn main() -> Result<()> {
                 } if p.menu.is_some() => Some(Close),
                 Event::KeyDown {
                     keycode: Some(k),
+                    keymod,
                     repeat,
                     ..
-                } if !repeat || matches!(k, K::Left | K::Right | K::Up | K::Down) => key(k, p.full),
+                } if !repeat || matches!(k, K::Left | K::Right | K::Up | K::Down) => {
+                    key(k, keymod, p.full)
+                }
                 Event::MouseWheel { y, .. } if p.menu.is_some() => {
                     p.scroll = p
                         .scroll
+                        .min(ui.max_scroll)
                         .saturating_add_signed(-y.signum() as isize)
                         .min(ui.max_scroll);
                     None
                 }
-                Event::MouseWheel { y, .. } => Some(Volume(y as f64 * 0.05)),
+                Event::MouseWheel { y, .. } => {
+                    Some(Volume(y as f64 * volume_step(keyboard.mod_state())))
+                }
                 Event::Window {
                     win_event: WindowEvent::MouseLeave,
                     ..
@@ -369,13 +417,26 @@ fn main() -> Result<()> {
                 Raise => {
                     canvas.window_mut().raise();
                 }
-                Menu(menu) if p.media.is_some() => {
+                Menu(menu)
+                    if match menu {
+                        crate::Menu::Queue => p.files.len() > 1,
+                        _ => p.media.is_some(),
+                    } =>
+                {
                     p.menu = if p.menu == Some(menu) {
                         None
                     } else {
                         Some(menu)
                     };
-                    p.scroll = 0;
+                    // Open the queue with the current file in view.
+                    p.scroll = match menu {
+                        crate::Menu::Queue => p.index.saturating_sub(3),
+                        _ => 0,
+                    };
+                }
+                Item(index) => {
+                    p.menu = None;
+                    load = Some(index);
                 }
                 Close => p.menu = None,
                 Track(index) => {
@@ -450,6 +511,7 @@ fn main() -> Result<()> {
                     } else {
                         p.mute = !p.mute;
                     }
+                    p.volume_changed = Some(Instant::now());
                     if let Some(m) = &p.media {
                         m.volume(p.gain());
                     }
@@ -469,8 +531,13 @@ fn main() -> Result<()> {
                             (ui::fraction(ui.mouse.0, canvas.output_size()?.0 as f32)
                                 * m.duration as f64) as u64
                         };
+                        let moved = t.min(m.duration) != m.position;
                         if let Err(e) = m.seek(t) {
                             eprintln!("{e}");
+                        } else if let Skip(delta) = action
+                            && moved
+                        {
+                            p.add_skip(delta);
                         }
                     }
                 }
@@ -483,10 +550,36 @@ fn main() -> Result<()> {
             p.hover = hover;
         }
         for paths in rx.try_iter() {
-            if !paths.is_empty() {
+            if paths.is_empty() {
+                continue;
+            }
+            scan += 1;
+            if paths.len() > 1 || paths[0].is_dir() {
+                // A large folder must not freeze the window.
+                let (tx, scan) = (found_tx.clone(), scan);
+                std::thread::spawn(move || tx.send((scan, queue::expand(paths))));
+            } else {
                 p.files = paths;
                 load = Some(0);
             }
+        }
+        for (id, paths) in found_rx.try_iter() {
+            // Files opened during the scan take priority.
+            if id != scan {
+                continue;
+            }
+            if !paths.is_empty() {
+                p.files = paths;
+                load = Some(0);
+            } else if p.media.is_none() {
+                p.error = "! no media files found".into();
+                redraw = true;
+            }
+        }
+        // One broken file must not stop the rest of the queue.
+        if load.is_none() && p.media.is_none() && !p.error.is_empty() && p.index + 1 < p.files.len()
+        {
+            load = Some(p.index + 1);
         }
         if let Some(i) = load {
             interval = Duration::from_millis(16);
@@ -544,7 +637,7 @@ fn main() -> Result<()> {
         {
             b.sync(&p);
         }
-        redraw |= ui.theme.refresh();
+        redraw |= ui.theme.refresh() | ui.frame_due(&p);
         if redraw {
             ui.draw(&mut canvas, &p, frame.as_ref())?;
             redraw = false;
@@ -621,7 +714,7 @@ fn playback() -> Result<()> {
     assert!(p.cursor_visible(idle, true));
     p.menu = Some(Menu::Rate);
     assert!(p.cursor_visible(idle, false));
-    ui.mouse = (720., 265.);
+    ui.mouse = (620., 265.);
     ui.draw(&mut canvas, &p, frame.as_ref())?;
     assert!(matches!(ui.hit(), Some(Action::Rate(0.5))));
     p.menu = Some(Menu::Tracks);
@@ -651,6 +744,31 @@ fn open_button() -> Result<()> {
     ui.draw(&mut canvas, &p, None)?;
     assert!(!ui.stale(320, false));
     Ok(())
+}
+
+#[test]
+fn skips_add_up() {
+    let mut p = Player::default();
+    let sum = |p: &Player| p.skipped.unwrap().0;
+    p.add_skip(5000);
+    p.add_skip(5000);
+    p.add_skip(5000);
+    assert_eq!(sum(&p), 15000);
+    p.add_skip(-5000);
+    assert_eq!(sum(&p), -5000);
+    p.skipped = Some((-5000, Instant::now() - Duration::from_secs(2)));
+    p.add_skip(-5000);
+    assert_eq!(sum(&p), -5000);
+}
+
+#[test]
+fn shift_volume() {
+    let up = |mods| match key(K::Up, mods, false) {
+        Some(Action::Volume(v)) => v,
+        _ => 0.,
+    };
+    assert_eq!(up(Mod::NOMOD), 0.05);
+    assert_eq!(up(Mod::RSHIFTMOD | Mod::NUMMOD), 0.01);
 }
 
 #[test]

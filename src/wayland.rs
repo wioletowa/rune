@@ -1,6 +1,8 @@
 // SDL 3.4 can request text/plain and then parse it as a URI list. Negotiate
 // the file MIME type directly on the same display, without a second window.
+use gio::glib::variant::{ToVariant, Variant};
 use std::{
+    collections::BTreeMap,
     io::Read,
     os::{fd::AsFd, unix::net::UnixStream},
     path::PathBuf,
@@ -22,13 +24,38 @@ use wayland_client::{
 };
 
 const URI: &str = "text/uri-list";
+const PORTAL: &str = "application/vnd.portal.filetransfer";
+
+fn transfer_args(key: &str) -> Variant {
+    // A bare Variant would be boxed as `v`; the portal expects `a{sv}`.
+    (key, BTreeMap::<String, Variant>::new()).to_variant()
+}
+/// Exchange a drag key for paths that this sandbox can read.
+fn portal_files(key: &str) -> crate::Result<Vec<PathBuf>> {
+    let reply = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE)?.call_sync(
+        Some("org.freedesktop.portal.Documents"),
+        "/org/freedesktop/portal/documents",
+        "org.freedesktop.portal.FileTransfer",
+        "RetrieveFiles",
+        Some(&transfer_args(key)),
+        None,
+        gio::DBusCallFlags::NONE,
+        3000,
+        gio::Cancellable::NONE,
+    )?;
+    Ok(reply
+        .child_get::<Vec<String>>(0)
+        .into_iter()
+        .map(PathBuf::from)
+        .collect())
+}
 pub struct Receiver<'a> {
     queue: EventQueue<State>,
     state: State,
     _video: &'a sdl3::VideoSubsystem,
 }
 struct State {
-    offer: Option<(WlDataOffer, UnixStream)>,
+    offer: Option<(WlDataOffer, UnixStream, &'static str)>,
     tx: Sender<Vec<PathBuf>>,
 }
 impl<'a> Receiver<'a> {
@@ -116,8 +143,9 @@ impl Dispatch<WlDataDevice, ()> for State {
             } => {
                 let mime = o.data::<Types>().and_then(|m| {
                     let types = m.lock().ok()?;
-                    [URI, "text/plain;charset=utf-8", "text/plain"]
+                    [PORTAL, URI, "text/plain;charset=utf-8", "text/plain"]
                         .into_iter()
+                        .filter(|t| *t != PORTAL || crate::sandboxed())
                         .find(|t| types.iter().any(|v| v == t))
                 });
                 if let Some(t) = mime
@@ -128,19 +156,27 @@ impl Dispatch<WlDataDevice, ()> for State {
                     // SDL releases its parallel offer on drop. Request the list
                     // before that, but only open files after a confirmed drop.
                     o.receive(t.into(), write.as_fd());
-                    s.offer = Some((o, read));
+                    s.offer = Some((o, read, t));
                 } else {
                     o.destroy();
                 }
             }
             Drop => {
-                if let Some((o, read)) = s.offer.take() {
+                if let Some((o, read, mime)) = s.offer.take() {
                     let tx = s.tx.clone();
                     std::thread::spawn(move || {
                         let _ = read.set_read_timeout(Some(Duration::from_secs(3)));
                         let mut text = String::new();
                         if read.take(1048576).read_to_string(&mut text).is_ok() {
-                            let _ = tx.send(super::parse_paths(&text));
+                            let paths = if mime == PORTAL {
+                                portal_files(text.trim_end_matches('\0')).unwrap_or_else(|e| {
+                                    eprintln!("{e}");
+                                    vec![]
+                                })
+                            } else {
+                                super::parse_paths(&text)
+                            };
+                            let _ = tx.send(paths);
                         }
                     });
                     o.finish();
@@ -148,7 +184,7 @@ impl Dispatch<WlDataDevice, ()> for State {
                 }
             }
             Leave => {
-                if let Some((o, _)) = s.offer.take() {
+                if let Some((o, ..)) = s.offer.take() {
                     o.destroy();
                 }
             }
@@ -156,4 +192,15 @@ impl Dispatch<WlDataDevice, ()> for State {
             _ => {}
         }
     }
+}
+#[test]
+fn transfer_signature() {
+    assert_eq!(transfer_args("key").type_().as_str(), "(sa{sv})");
+}
+#[test]
+#[ignore = "set RUNE_TEST_TRANSFER to a key from the FileTransfer portal"]
+fn portal_transfer() -> crate::Result<()> {
+    let files = portal_files(&std::env::var("RUNE_TEST_TRANSFER")?)?;
+    assert!(!files.is_empty() && files.iter().all(|f| f.is_file()));
+    Ok(())
 }

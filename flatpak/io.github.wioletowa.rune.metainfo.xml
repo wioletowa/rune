@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.wioletowa.rune</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <name>RUNE</name>
+  <summary>Play video and audio files</summary>
+  <summary xml:lang="ru">Просмотр видео и аудио</summary>
+  <developer id="io.github.wioletowa">
+    <name>wioletowa</name>
+  </developer>
+  <description>
+    <p>A light media player for Wayland with a text-style interface.</p>
+    <p xml:lang="ru">Лёгкий медиаплеер для Wayland с интерфейсом в текстовом стиле.</p>
+    <ul>
+      <li>Audio track and subtitle selection</li>
+      <li xml:lang="ru">Выбор звуковой дорожки и субтитров</li>
+      <li>Playback speed from 0.5× to 2×</li>
+      <li xml:lang="ru">Скорость от 0,5× до 2×</li>
+      <li>File queue and drag and drop</li>
+      <li xml:lang="ru">Очередь файлов и перетаскивание</li>
+      <li>Media controls through MPRIS</li>
+      <li xml:lang="ru">Управление через MPRIS</li>
+    </ul>
+  </description>
+  <launchable type="desktop-id">io.github.wioletowa.rune.desktop</launchable>
+  <url type="homepage">https://github.com/wioletowa/rune</url>
+  <url type="bugtracker">https://github.com/wioletowa/rune/issues</url>
+  <url type="vcs-browser">https://github.com/wioletowa/rune</url>
+  <screenshots>
+    <screenshot type="default">
+      <image>https://raw.githubusercontent.com/wioletowa/rune/main/docs/play.png</image>
+      <caption>Video playback</caption>
+      <caption xml:lang="ru">Воспроизведение видео</caption>
+    </screenshot>
+    <screenshot>
+      <image>https://raw.githubusercontent.com/wioletowa/rune/main/docs/home.png</image>
+      <caption>Start screen</caption>
+      <caption xml:lang="ru">Стартовый экран</caption>
+    </screenshot>
+  </screenshots>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="0.1.0" date="2026-12-22"/>
+  </releases>
+</component>

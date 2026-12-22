@@ -30,7 +30,7 @@ impl Bus {
             ("CanRaise", true.to_variant()),
             ("CanQuit", true.to_variant()),
             ("Identity", "RUNE".to_variant()),
-            ("DesktopEntry", "rune".to_variant()),
+            ("DesktopEntry", crate::APP_ID.to_variant()),
             ("HasTrackList", false.to_variant()),
             ("SupportedUriSchemes", vec!["file"].to_variant()),
             (
@@ -113,7 +113,15 @@ impl Bus {
                 })
                 .build()?;
         }
-        let name = format!("{ROOT}.rune.instance{}", std::process::id());
+        let name = if crate::sandboxed() {
+            // Flatpak only grants names under the app id, and process ids
+            // repeat between sandboxes, so use the unique connection name.
+            let id = conn.unique_name().ok_or("Missing D-Bus name")?;
+            let id = id.replace(|c: char| !c.is_ascii_alphanumeric(), "_");
+            format!("{ROOT}.{}.instance{id}", crate::APP_ID)
+        } else {
+            format!("{ROOT}.rune.instance{}", std::process::id())
+        };
         // A disappearing session bus must not terminate local playback.
         conn.set_exit_on_close(false);
         let reply = conn.call_sync(

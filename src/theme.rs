@@ -76,10 +76,15 @@ pub struct Theme {
 impl Theme {
     pub fn new() -> Self {
         let path = env::var_os("RUNE_COLORS").map(PathBuf::from).or_else(|| {
-            let config = env::var_os("XDG_CONFIG_HOME")
-                .filter(|p| !p.is_empty())
-                .map(PathBuf::from)
-                .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
+            // Flatpak points XDG_CONFIG_HOME at a private directory.
+            let config = env::var_os(if crate::sandboxed() {
+                "HOST_XDG_CONFIG_HOME"
+            } else {
+                "XDG_CONFIG_HOME"
+            })
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
             Some(config.join("gtk-4.0/hikari-colors.css"))
         });
         Self {
