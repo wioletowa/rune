@@ -68,7 +68,8 @@ struct Player {
     mute: bool,
     full: bool,
     drag: bool,
-    /// The current file was reached by going back through the queue.
+    /// The current file was reached by going back through the queue, and has
+    /// not started playing yet.
     back: bool,
     error: String,
     serial: u64,
@@ -121,6 +122,19 @@ impl Player {
         self.media = None;
         self.error = format!("! {e}");
         eprintln!("{}  {}", self.name(), self.error);
+    }
+    /// Fail because of a command. Stay on this file, as the user did not ask
+    /// for another one.
+    fn halt(&mut self, e: Box<dyn std::error::Error>) {
+        self.fail(e);
+        self.stopped = true;
+    }
+    /// The file to load by itself after the current one failed.
+    fn next_after_error(&self) -> Option<(usize, bool)> {
+        if self.media.is_some() || self.error.is_empty() || self.stopped {
+            return None;
+        }
+        after_broken(self.index, self.files.len(), self.back)
     }
     fn load(&mut self, index: usize, back: bool) {
         self.back = back;
@@ -431,7 +445,7 @@ fn main() -> Result<()> {
                             if let Some(m) = &mut p.media
                                 && let Err(e) = m.toggle()
                             {
-                                p.fail(e);
+                                p.halt(e);
                             }
                             Some(Full)
                         }
@@ -510,7 +524,7 @@ fn main() -> Result<()> {
                             let _ = m.seek(0);
                         }
                         if let Err(e) = paused {
-                            p.fail(e);
+                            p.halt(e);
                         }
                     }
                 }
@@ -551,7 +565,7 @@ fn main() -> Result<()> {
                                 // Files without seeking replay from a fresh start.
                                 load = Some((p.index, false));
                             } else {
-                                p.fail(e);
+                                p.halt(e);
                             }
                         }
                     } else if !p.files.is_empty() {
@@ -636,8 +650,8 @@ fn main() -> Result<()> {
             }
         }
         // One broken file must not stop the rest of the queue.
-        if load.is_none() && p.media.is_none() && !p.error.is_empty() {
-            load = after_broken(p.index, p.files.len(), p.back);
+        if load.is_none() {
+            load = p.next_after_error();
         }
         if let Some((i, back)) = load {
             interval = Duration::from_millis(16);
@@ -669,6 +683,9 @@ fn main() -> Result<()> {
                         clock_updated = true;
                         let height = canvas.window().size().1;
                         redraw |= prev != m.position && (!p.full || ui.bar_visible(height, p.drag));
+                    }
+                    if m.has_video || m.position > 0 {
+                        p.back = false;
                     }
                     if m.ended && p.index + 1 < p.files.len() {
                         frame = None;
@@ -844,6 +861,18 @@ fn broken_files_keep_direction() {
     assert_eq!(after_broken(1, 3, true), Some((0, true)));
     assert_eq!(after_broken(0, 3, true), Some((1, false)));
     assert_eq!(after_broken(2, 3, false), None);
+}
+
+#[test]
+fn failed_command_stays() {
+    let mut p = Player {
+        files: vec!["a".into(), "b".into()],
+        ..Default::default()
+    };
+    p.fail("broken".into());
+    assert_eq!(p.next_after_error(), Some((1, false)));
+    p.halt("cannot pause".into());
+    assert_eq!(p.next_after_error(), None);
 }
 
 #[test]

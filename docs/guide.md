@@ -84,6 +84,8 @@ cargo test --release
 # Для короткого тестового видео длительностью 2–10 секунд
 SDL_VIDEO_DRIVER=dummy RUNE_TEST_VIDEO=clip.mp4 cargo test --release playback -- --ignored
 RUNE_TEST_MKV=multi.mkv cargo test --release switch_tracks -- --ignored
+RUNE_TEST_ROTATED=phone.mp4 cargo test --release rotated_subtitles -- --ignored
+RUNE_TEST_OGV=clip.ogv cargo test --release ogg_title -- --ignored
 RUNE_TEST_AUDIO=track.mp3 RUNE_EXPECT_COVER=1 cargo test --release audio_cover -- --ignored
 ```
 

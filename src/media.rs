@@ -86,6 +86,8 @@ pub struct Media {
     /// Tags of the whole file, and tags of its separate tracks.
     file_tags: Metadata,
     track_tags: Metadata,
+    /// OGG has no tags for the whole file.
+    ogg: bool,
     pub art: Option<tempfile::NamedTempFile>,
     turn: Turn,
     pub tracks: Vec<Track>,
@@ -123,6 +125,53 @@ fn prefer_software() {
     }
 }
 
+/// Rotate a video that has subtitles before they are drawn into the picture.
+/// Runs on the first buffer that leaves `pad`. Other videos are rotated on the
+/// GPU, which costs less.
+fn turn_before_subtitles(pad: &gst::Pad) -> Result<()> {
+    use gst::event::{StreamCollection, Tag};
+    let turned = (0..)
+        .map_while(|i| pad.sticky_event::<Tag>(i))
+        .filter_map(|e| {
+            let tag = e.tag().get::<gst::tags::ImageOrientation>()?;
+            Some(Turn::parse(tag.get()))
+        })
+        .last()
+        .is_some_and(|t| t != Turn::default());
+    let subtitles = pad.sticky_event::<StreamCollection>(0).is_some_and(|e| {
+        e.stream_collection()
+            .iter()
+            .any(|s| s.stream_type() == gst::StreamType::TEXT)
+    });
+    // The CPU cannot read frames that stay in GPU memory.
+    let readable = pad.current_caps().is_some_and(|c| {
+        c.features(0)
+            .is_none_or(|f| f.contains(gst::CAPS_FEATURE_MEMORY_SYSTEM_MEMORY))
+    });
+    if !turned || !subtitles || !readable {
+        return Ok(());
+    }
+    let next = pad.peer().ok_or("Video is not linked")?;
+    let bin = pad
+        .parent_element()
+        .and_then(|e| e.parent())
+        .and_downcast::<gst::Bin>()
+        .ok_or("Missing video bin")?;
+    let convert = gst::ElementFactory::make("videoconvert").build()?;
+    // It also replaces the orientation tag, so the picture is not turned twice.
+    let flip = gst::ElementFactory::make("videoflip")
+        .property_from_str("video-direction", "auto")
+        .build()?;
+    bin.add_many([&convert, &flip])?;
+    convert.link(&flip)?;
+    pad.unlink(&next)?;
+    pad.link(&convert.static_pad("sink").ok_or("Missing pad")?)?;
+    flip.static_pad("src").ok_or("Missing pad")?.link(&next)?;
+    flip.sync_state_with_parent()?;
+    convert.sync_state_with_parent()?;
+    Ok(())
+}
+
 impl Media {
     pub fn open(path: &Path, volume: f64) -> Result<Self> {
         gst::init()?;
@@ -149,6 +198,24 @@ impl Media {
         if let Ok(filter) = gst::ElementFactory::make("scaletempo").build() {
             player.set_property("audio-filter", filter);
         }
+        // playbin3 has no property for a filter in front of the subtitles, so
+        // find its first video converter by name.
+        player
+            .downcast_ref::<gst::Bin>()
+            .ok_or("Invalid player")?
+            .connect_deep_element_added(|_, _, element| {
+                if element.name() == "vdconv"
+                    && let Some(pad) = element.static_pad("src")
+                {
+                    let mask = gst::PadProbeType::BLOCK | gst::PadProbeType::BUFFER;
+                    pad.add_probe(mask, |pad, _| {
+                        if let Err(e) = turn_before_subtitles(pad) {
+                            eprintln!("Rotation: {e}");
+                        }
+                        gst::PadProbeReturn::Remove
+                    });
+                }
+            });
         #[cfg(test)]
         player.set_property(
             "audio-sink",
@@ -160,6 +227,7 @@ impl Media {
         let media = Self {
             file_tags: Metadata::default(),
             track_tags: Metadata::default(),
+            ogg: false,
             art: None,
             turn: Turn::default(),
             tracks: vec![],
@@ -247,8 +315,8 @@ impl Media {
         }
         Ok(())
     }
-    /// Title, artist and album. OGG keeps them in the audio track, but in a
-    /// video the tags of a track describe only that track.
+    /// Title, artist and album. OGG and some audio files keep them in a track,
+    /// but in other videos the tags of a track describe only that track.
     pub fn tags(&self) -> [&str; 3] {
         let video = self.has_video || self.tracks.iter().any(|t| t.kind == gst::StreamType::VIDEO);
         let (file, track) = (&self.file_tags, &self.track_tags);
@@ -258,7 +326,7 @@ impl Media {
             (&file.album, &track.album),
         ]
         .map(|(file, track)| {
-            if file.is_empty() && !video {
+            if file.is_empty() && (self.ogg || !video) {
                 track.as_str()
             } else {
                 file.as_str()
@@ -278,6 +346,9 @@ impl Media {
             self.file_tags.read(&tags);
         } else {
             self.track_tags.read(&tags);
+        }
+        if let Some(t) = tags.get::<gst::tags::ContainerFormat>() {
+            self.ogg = t.get() == "Ogg";
         }
         if let Some(t) = tags.get::<gst::tags::ImageOrientation>() {
             self.turn = Turn::parse(t.get());
@@ -550,9 +621,16 @@ pub fn upload<'a>(
     } else {
         y
     };
-    frame
-        .texture
-        .update_yuv(None, y, pitch, u, stride[1] as usize, v, stride[2] as usize)?;
+    let (du, dv) = (stride[1] as usize, stride[2] as usize);
+    if let Err(e) = frame.texture.update_yuv(None, y, pitch, u, du, v, dv) {
+        if info.colorimetry().matrix() != gst_video::VideoColorMatrix::Bt2020 {
+            return Err(e.into());
+        }
+        // SDL cannot convert BT.2020 without a GPU. BT.709 is close enough.
+        // The frame keeps its own colorspace, so this happens only once.
+        frame.texture = yuv_texture(creator, SDL_COLORSPACE_BT709_LIMITED, (tw, th))?;
+        frame.texture.update_yuv(None, y, pitch, u, du, v, dv)?;
+    }
     Ok(())
 }
 
@@ -596,6 +674,39 @@ fn switch_tracks() -> Result<()> {
     std::thread::sleep(std::time::Duration::from_millis(400));
     m.clock();
     assert!((500..750).contains(&(m.position - start)));
+    Ok(())
+}
+
+#[test]
+#[ignore = "set RUNE_TEST_ROTATED to a landscape video with subtitles and a rotation of 90 or 270"]
+fn rotated_subtitles() -> Result<()> {
+    let path = std::env::var("RUNE_TEST_ROTATED")?;
+    let mut m = Media::open(Path::new(&path), 0.)?;
+    let start = std::time::Instant::now();
+    loop {
+        if let Some(sample) = m.poll()? {
+            let info = VideoInfo::from_caps(sample.caps().unwrap())?;
+            // Already upright, so the subtitles are too.
+            assert!(info.height() > info.width());
+            assert_eq!(m.turn(), Turn::default());
+            return Ok(());
+        }
+        assert!(start.elapsed().as_secs() < 5, "No video");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+#[test]
+#[ignore = "set RUNE_TEST_OGV to an OGG video with a title"]
+fn ogg_title() -> Result<()> {
+    let path = std::env::var("RUNE_TEST_OGV")?;
+    let mut m = Media::open(Path::new(&path), 0.)?;
+    let start = std::time::Instant::now();
+    while !m.has_video || m.tags()[0].is_empty() {
+        m.poll()?;
+        assert!(start.elapsed().as_secs() < 5, "No title");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
     Ok(())
 }
 
