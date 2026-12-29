@@ -63,20 +63,7 @@ impl<'a> Receiver<'a> {
         if video.current_video_driver() != "wayland" {
             return None;
         }
-        // SAFETY: SDL owns the display for the lifetime of the borrowed video subsystem.
-        let backend = unsafe {
-            use sdl3::sys::properties::*;
-            let ptr = SDL_GetPointerProperty(
-                SDL_GetGlobalProperties(),
-                c"SDL.video.wayland.wl_display".as_ptr(),
-                std::ptr::null_mut(),
-            );
-            if ptr.is_null() {
-                return None;
-            }
-            Backend::from_foreign_display(ptr.cast())
-        };
-        let conn = Connection::from_backend(backend);
+        let conn = connection()?;
         let (globals, queue) = registry_queue_init::<State>(&conn).ok()?;
         let q = &queue.handle();
         let seat: WlSeat = globals.bind(q, 1..=5, ()).ok()?;
@@ -203,4 +190,54 @@ fn portal_transfer() -> crate::Result<()> {
     let files = portal_files(&std::env::var("RUNE_TEST_TRANSFER")?)?;
     assert!(!files.is_empty() && files.iter().all(|f| f.is_file()));
     Ok(())
+}
+
+fn connection() -> Option<Connection> {
+    // SAFETY: SDL owns the display for the lifetime of the borrowed video subsystem.
+    let backend = unsafe {
+        use sdl3::sys::properties::*;
+        let ptr = SDL_GetPointerProperty(
+            SDL_GetGlobalProperties(),
+            c"SDL.video.wayland.wl_display".as_ptr(),
+            std::ptr::null_mut(),
+        );
+        if ptr.is_null() {
+            return None;
+        }
+        Backend::from_foreign_display(ptr.cast())
+    };
+    Some(Connection::from_backend(backend))
+}
+
+use wayland_protocols::xdg::activation::v1::client::xdg_activation_v1::XdgActivationV1;
+delegate_noop!(State:ignore XdgActivationV1);
+
+/// Pass Nautilus' one-shot focus token to the compositor without changing
+/// the process environment while GIO and GStreamer threads are running.
+pub fn activate(window: &sdl3::video::Window, token: String) -> Option<()> {
+    use wayland_client::{Proxy, backend::ObjectId, protocol::wl_surface::WlSurface};
+    if token.is_empty() {
+        return None;
+    }
+    let conn = connection()?;
+    // SAFETY: SDL owns this wl_surface on the borrowed display. The window
+    // stays alive until after the request is flushed.
+    let id = unsafe {
+        use sdl3::sys::{properties::*, video::*};
+        let ptr = SDL_GetPointerProperty(
+            SDL_GetWindowProperties(window.raw()),
+            SDL_PROP_WINDOW_WAYLAND_SURFACE_POINTER,
+            std::ptr::null_mut(),
+        );
+        if ptr.is_null() {
+            return None;
+        }
+        ObjectId::from_ptr(WlSurface::interface(), ptr.cast()).ok()?
+    };
+    let surface = WlSurface::from_id(&conn, id).ok()?;
+    let (globals, queue) = registry_queue_init::<State>(&conn).ok()?;
+    let activation: XdgActivationV1 = globals.bind(&queue.handle(), 1..=1, ()).ok()?;
+    activation.activate(token, &surface);
+    activation.destroy();
+    conn.flush().ok()
 }

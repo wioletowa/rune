@@ -1,0 +1,14 @@
+<node>
+  <interface name="org.gnome.NautilusPreviewer2">
+    <method name="ShowFile">
+      <arg type="s" name="uri" direction="in"/>
+      <arg type="s" name="windowHandle" direction="in"/>
+      <arg type="b" name="closeIfAlreadyShown" direction="in"/>
+      <arg type="s" name="activationToken" direction="in"/>
+    </method>
+    <method name="Close"/>
+    <property name="Visible" type="b" access="read"/>
+    <property name="ParentHandle" type="s" access="read"/>
+    <signal name="SelectionEvent"><arg type="u" name="direction"/></signal>
+  </interface>
+</node>

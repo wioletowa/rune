@@ -7,7 +7,7 @@ const MEDIA: &[&str] = &[
     "opus", "wav", "wma", "wv",
 ];
 
-fn is_media(path: &Path) -> bool {
+pub fn is_media(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| MEDIA.contains(&e.to_ascii_lowercase().as_str()))
@@ -47,7 +47,7 @@ fn scan(dir: &Path, found: &mut Vec<PathBuf>) {
         // Links to folders are skipped, because they can form a loop.
         if entry.file_type().is_ok_and(|t| t.is_dir()) {
             scan(&path, found);
-        } else if is_media(&path) && path.is_file() {
+        } else if (is_media(&path) || crate::picture::supported(&path)) && path.is_file() {
             found.push(path);
         }
     }
@@ -61,8 +61,14 @@ pub fn expand(paths: Vec<PathBuf>) -> Vec<PathBuf> {
     let single = paths.len() == 1;
     for path in paths {
         if path.is_dir() {
-            scan(&path, &mut found);
-        } else if single || is_media(&path) {
+            let mut folder = Vec::new();
+            scan(&path, &mut folder);
+            // Keep album art out of music queues, while allowing photo folders.
+            if folder.iter().any(|file| is_media(file)) {
+                folder.retain(|file| is_media(file));
+            }
+            found.extend(folder);
+        } else if single || is_media(&path) || crate::picture::supported(&path) {
             found.push(path);
         }
     }
@@ -97,5 +103,17 @@ fn folders() -> crate::Result<()> {
             root.join("Season 2/e1.webm")
         ]
     );
+    Ok(())
+}
+
+#[test]
+fn photo_folder() -> crate::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let paths = ["2.PNG", "10.jpg"].map(|name| dir.path().join(name));
+    for path in &paths {
+        std::fs::write(path, [])?;
+    }
+    assert_eq!(expand(vec![dir.path().to_owned()]), paths);
+    assert_eq!(expand(paths.to_vec()), paths);
     Ok(())
 }

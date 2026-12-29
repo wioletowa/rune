@@ -4,7 +4,7 @@
 
 # RUNE
 
-Лёгкий медиаплеер на Rust.
+Лёгкий медиаплеер и просмотрщик изображений на Rust.
 
 <img src="docs/play.png" width="720" alt="Воспроизведение видео в RUNE">
 
@@ -12,6 +12,7 @@
 
 ## Возможности
 
+- Изображения с масштабированием и панелью сведений по клавише I
 - Видео и аудио, встроенные обложки, очередь файлов
 - Выбор звуковой дорожки и субтитров, скорость от 0,5× до 2×
 - Перетаскивание файлов и целых папок в окно
@@ -21,9 +22,18 @@
 |:---:|:---:|
 | <img src="docs/home.png" alt="Стартовый экран"> | <img src="docs/menu.png" alt="Меню скорости"> |
 
-## Сборка
+## NixOS
 
-Arch Linux:
+При включённых `nix-command` и `flakes` запустить без установки или установить в профиль можно так
+
+```sh
+nix run github:wioletowa/rune
+nix profile install github:wioletowa/rune
+```
+
+Пакет уже включает предпросмотр по пробелу в Nautilus. Если установлен Sushi, уберите его из конфигурации во избежание конфликта. В локальном клоне используйте `nix run .` или `nix build .`. Поддерживаются `x86_64-linux` и `aarch64-linux`. [Установка через конфигурацию NixOS и подключение Nautilus](docs/guide.md#nixos).
+
+## Сборка на Arch Linux
 
 ```sh
 sudo pacman -S --needed rust pkgconf wayland sdl3 dav1d gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad gst-plugins-ugly gst-libav ttf-dejavu
@@ -32,6 +42,10 @@ cd rune
 cargo build --release --locked
 ./target/release/rune видео.mkv
 ```
+
+## Предпросмотр в Nautilus
+
+Для локальных изображений, видео и аудио RUNE можно назначить обработчиком пробела вместо Sushi. При установке через Nix сервис уже включён. Для ручной сборки в корне проекта выполните `./preview.sh enable`. Для возврата к системному обработчику выполните `./preview.sh disable`. [Устройство и ограничения режима](docs/guide.md#предпросмотр-в-nautilus).
 
 ## Клавиши
 

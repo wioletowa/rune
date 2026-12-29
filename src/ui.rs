@@ -1,3 +1,4 @@
+mod viewer;
 use crate::{Action, Player, Result, media::Frame};
 use sdl3::{
     pixels::{Color, PixelFormat},
@@ -52,11 +53,31 @@ impl Popup {
         }
     }
 }
+/// Reversing a slide continues from its current position.
+#[derive(Default)]
+struct Slide {
+    phase: f32,
+    open: bool,
+}
+impl Slide {
+    fn step(&mut self, open: bool, dt: f32, duration: f32) {
+        self.open = open;
+        self.phase = (self.phase + if open { dt } else { -dt } / duration).clamp(0., 1.);
+    }
+    fn value(&self) -> f32 {
+        self.phase * self.phase * (3. - 2. * self.phase)
+    }
+    fn moving(&self) -> bool {
+        self.phase != self.open as u8 as f32
+    }
+}
 struct Glyph<'a> {
     texture: Texture<'a>,
     metrics: fontdue::Metrics,
 }
 pub struct Ui<'a> {
+    pub picture: Option<Texture<'a>>,
+    audio_left: Option<f32>,
     pub theme: crate::theme::Theme,
     font: fontdue::Font,
     creator: &'a TextureCreator<WindowContext>,
@@ -65,6 +86,12 @@ pub struct Ui<'a> {
     pub max_scroll: usize,
     pub mouse: (f32, f32),
     drawn: (Option<usize>, bool),
+    tick: Instant,
+    sidebar: Slide,
+    controls: Slide,
+    menu: Option<crate::Menu>,
+    menu_slide: Slide,
+    serial: u64,
     popup: Popup,
     skip: Popup,
     queue_button: f32,
@@ -115,6 +142,8 @@ impl<'a> Ui<'a> {
             .ok_or("Set RUNE_FONT to a monospace TTF file")?;
         let font = fontdue::Font::from_bytes(std::fs::read(path)?, Default::default())?;
         Ok(Self {
+            picture: None,
+            audio_left: None,
             theme: crate::theme::Theme::new(),
             font,
             creator,
@@ -125,6 +154,12 @@ impl<'a> Ui<'a> {
             drawn: (None, false),
             queue_button: 0.,
             scale: 1.,
+            tick: Instant::now(),
+            sidebar: Slide::default(),
+            controls: Slide::default(),
+            menu: None,
+            menu_slide: Slide::default(),
+            serial: 0,
             popup: Popup::new(0.8),
             skip: Popup::new(0.),
         })
@@ -241,12 +276,62 @@ impl<'a> Ui<'a> {
         self.drawn != (self.hovered(), self.bar_visible(height, drag))
     }
     pub fn animating(&self, p: &Player) -> bool {
-        !p.hover
-            && (self.popup.moving(p.volume_open(), p.gain() as f32)
-                || self.skip.moving(p.skip_open(), 0.))
+        if p.hover {
+            return false;
+        }
+        if p.picture.is_some() {
+            return self.sidebar.moving();
+        }
+        self.controls.moving()
+            || self.menu_slide.moving()
+            || self.popup.moving(p.volume_open(), p.gain() as f32)
+            || (!p.preview && self.skip.moving(p.skip_open(), 0.))
     }
     pub fn frame_due(&self, p: &Player) -> bool {
-        self.animating(p) && self.popup.tick.elapsed() >= Duration::from_millis(14)
+        self.animating(p) && self.tick.elapsed() >= Duration::from_millis(12)
+    }
+    pub fn panel_width(&self, w: f32) -> f32 {
+        (w.min(296.) * self.sidebar.value()).round()
+    }
+    fn transitions(&mut self, p: &Player, h: u32) {
+        let dt = self.tick.elapsed().as_secs_f32().min(0.032);
+        self.tick = Instant::now();
+        if self.serial != p.serial {
+            self.serial = p.serial;
+            self.sidebar = Slide::default();
+            self.controls = Slide::default();
+        }
+        if let Some(pic) = &p.picture {
+            self.sidebar.step(!p.preview && pic.info, dt, 0.22);
+            return;
+        }
+        let visible = self.bar_visible(h, p.drag);
+        if p.preview {
+            let open = p
+                .media
+                .as_ref()
+                .is_some_and(|m| !m.loading() && (!m.has_video || m.paused || visible));
+            self.controls.step(open, dt, 0.16);
+        } else if p.full && p.media.is_some() {
+            self.controls.step(visible || p.menu.is_some(), dt, 0.16);
+        } else {
+            self.controls = Slide {
+                phase: 1.,
+                open: true,
+            };
+        }
+        if p.menu != self.menu {
+            self.menu = p.menu;
+            self.menu_slide = Slide::default();
+        }
+        self.menu_slide.step(p.menu.is_some(), dt, 0.14);
+    }
+    #[cfg(test)]
+    pub fn settle(&mut self, p: &Player, height: u32) {
+        for _ in 0..8 {
+            self.tick -= Duration::from_millis(32);
+            self.transitions(p, height);
+        }
     }
     fn volume_popup(&mut self, c: &mut WindowCanvas, p: &Player, w: f32, mid: f32) -> Result<()> {
         let ease = self.popup.step(p.volume_open(), p.gain() as f32);
@@ -293,6 +378,51 @@ impl<'a> Ui<'a> {
         c.draw_rect(r)?;
         self.center(c, (x, mid), &label, 24, fade(colors.accent, 255. * ease))
     }
+    fn preview_controls(&mut self, c: &mut WindowCanvas, p: &Player, w: f32, h: f32) -> Result<()> {
+        let Some(m) = &p.media else { return Ok(()) };
+        if self.controls.value() == 0. {
+            return Ok(());
+        }
+        let h = h + (54. * (1. - self.controls.value())).round();
+        let colors = self.theme.colors;
+        c.set_blend_mode(BlendMode::Blend);
+        rect(c, FRect::new(0., h - 54., w, 54.), fade(colors.panel, 218.))?;
+        let fraction = if p.drag {
+            fraction(self.mouse.0, w)
+        } else {
+            (m.position as f64 / m.duration.max(1) as f64).min(1.)
+        };
+        let row = h - 35.;
+        self.button(
+            c,
+            (31., row),
+            if m.paused { ">" } else { "||" },
+            Action::Play,
+            true,
+        )?;
+        let pos = time((fraction * m.duration as f64) as u64);
+        let total = time(m.duration);
+        let label = if w > 210. {
+            format!("{pos} / {total}")
+        } else {
+            pos
+        };
+        self.text(
+            c,
+            (w - 18. - step(14) * label.len() as f32, row),
+            &label,
+            14,
+            colors.ink,
+        )?;
+        let width = w - 36.;
+        let played = width * fraction as f32;
+        rect(c, FRect::new(18., h - 14., width, 3.), colors.line)?;
+        rect(c, FRect::new(18., h - 14., played, 3.), colors.fill)?;
+        rect(c, FRect::new(16. + played, h - 16., 5., 7.), colors.accent)?;
+        self.hits
+            .push((FRect::new(12., h - 23., w - 24., 23.), Action::Seek));
+        Ok(())
+    }
     fn present(&mut self, c: &mut WindowCanvas, height: f32, drag: bool) {
         self.drawn = (self.hovered(), self.bar_visible(height as u32, drag));
         c.present();
@@ -307,9 +437,12 @@ impl<'a> Ui<'a> {
         c.set_scale(self.scale, self.scale)?;
         let (w, h) = (w as f32, h as f32);
         let full = p.full && p.media.is_some();
-        let show_bar = p.menu.is_some() || !full || self.bar_visible(h as u32, p.drag);
-        let bottom = if full { h } else { h - BAR };
+        self.transitions(p, h as u32);
+        let bar_height = (BAR * self.controls.value()).round();
+        let show_bar = bar_height > 0.;
+        let bottom = if full || p.preview { h } else { h - BAR };
         self.hits.clear();
+        self.audio_left = None;
         c.set_draw_color(self.theme.colors.background);
         c.clear();
         if p.hover {
@@ -338,9 +471,45 @@ impl<'a> Ui<'a> {
             self.present(c, h, p.drag);
             return Ok(());
         }
+        if let Some(pic) = &p.picture {
+            self.draw_picture(c, pic, &p.error, w, h, p.preview)?;
+            self.present(c, h, p.drag);
+            return Ok(());
+        }
+        if p.preview
+            && p.media
+                .as_ref()
+                .is_some_and(|m| !m.has_video && !m.loading())
+        {
+            self.hits.push((FRect::new(0., 0., w, h), Action::Screen));
+            self.audio_card(c, p, frame, w, h)?;
+            if self.controls.moving() {
+                c.set_blend_mode(BlendMode::Blend);
+                rect(
+                    c,
+                    FRect::new(0., 0., w, h),
+                    fade(
+                        self.theme.colors.background,
+                        255. * (1. - self.controls.value()),
+                    ),
+                )?;
+            }
+            self.volume_popup(c, p, w, h / 2.)?;
+            self.present(c, h, p.drag);
+            return Ok(());
+        }
         if p.media.is_some() {
             self.hits.push((
-                FRect::new(0., 0., w, if show_bar { h - BAR } else { h }),
+                FRect::new(
+                    0.,
+                    0.,
+                    w,
+                    if show_bar && !p.preview {
+                        h - bar_height
+                    } else {
+                        h
+                    },
+                ),
                 Action::Screen,
             ));
         }
@@ -367,6 +536,26 @@ impl<'a> Ui<'a> {
                 None,
                 f.turn.flip,
                 false,
+            )?;
+        } else if p.preview {
+            let label = if !p.error.is_empty() {
+                &p.error
+            } else {
+                &p.name()
+            };
+            self.center(
+                c,
+                (
+                    w / 2.,
+                    if p.media.is_some() {
+                        bottom / 2.
+                    } else {
+                        h / 2.
+                    },
+                ),
+                &clip(label, w - 36., 16),
+                16,
+                self.theme.colors.ink,
             )?;
         } else if !p.media.as_ref().is_some_and(|m| m.loading()) {
             let mid = (w / 2., bottom / 2.);
@@ -416,10 +605,16 @@ impl<'a> Ui<'a> {
                 c.draw_rect(r)?;
             }
         }
+        if p.preview {
+            self.preview_controls(c, p, w, h)?;
+            self.volume_popup(c, p, w, h / 2.)?;
+            self.present(c, h, p.drag);
+            return Ok(());
+        }
         self.volume_popup(c, p, w, (bottom / 2.).round())?;
         self.skip_popup(c, p, w, (bottom / 2.).round())?;
         if show_bar {
-            let y = h - BAR;
+            let y = h - bar_height;
             rect(c, FRect::new(0., y, w, 108.), self.theme.colors.panel)?;
             rect(c, FRect::new(0., y, w, 1.), self.theme.colors.line)?;
             let (mut pos, dur, paused) = p
@@ -598,7 +793,7 @@ impl<'a> Ui<'a> {
             let x = (button - width / 2.).round().min(w - width - 18.).max(18.);
             let count = total.min(fit);
             self.max_scroll = total - count;
-            let y = h - BAR - 10. - count as f32 * 27.;
+            let y = h - BAR - (10. * self.menu_slide.value()).round() - count as f32 * 27.;
             self.hits.push((FRect::new(0., 0., w, h), Action::Close));
             rect(
                 c,
@@ -710,4 +905,18 @@ fn volume_popup() {
         p.advance(false, 0.5, 0.016);
     }
     assert!(!p.moving(false, 0.5));
+}
+
+#[test]
+fn slide_reverses() {
+    let mut slide = Slide::default();
+    slide.step(true, 0.1, 0.2);
+    assert_eq!(slide.value(), 0.5);
+    slide.step(false, 0.02, 0.2);
+    assert!(slide.value() > 0. && slide.value() < 0.5 && slide.moving());
+    slide.step(true, 0.2, 0.2);
+    assert_eq!(slide.value(), 1.);
+    assert!(!slide.moving());
+    slide.step(false, 0.3, 0.2);
+    assert!(!slide.moving());
 }
