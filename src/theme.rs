@@ -2,7 +2,7 @@ use sdl3::pixels::Color;
 use std::{
     env, fs,
     path::PathBuf,
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, Instant},
 };
 
 #[derive(Clone, Copy, PartialEq)]
@@ -69,7 +69,8 @@ impl Palette {
 pub struct Theme {
     pub colors: Palette,
     path: Option<PathBuf>,
-    modified: Option<SystemTime>,
+    // Compared by content: Nix store files all share one mtime.
+    css: String,
     next: Instant,
 }
 
@@ -85,12 +86,12 @@ impl Theme {
             .filter(|p| !p.is_empty())
             .map(PathBuf::from)
             .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
-            Some(config.join("gtk-4.0/hikari-colors.css"))
+            Some(config.join("rune/colors.css"))
         });
         Self {
             colors: Palette::parse(""),
             path,
-            modified: None,
+            css: String::new(),
             next: Instant::now(),
         }
     }
@@ -100,32 +101,44 @@ impl Theme {
         }
         self.next = Instant::now() + Duration::from_secs(1);
         let Some(path) = &self.path else { return false };
-        let Ok(modified) = fs::metadata(path).and_then(|m| m.modified()) else {
-            return false;
-        };
-        if Some(modified) == self.modified {
-            return false;
-        }
         let Ok(css) = fs::read_to_string(path) else {
             return false;
         };
-        if css.trim().is_empty() {
+        if css.trim().is_empty() || css == self.css {
             return false;
         }
-        self.modified = Some(modified);
         let colors = Palette::parse(&css);
         let changed = colors != self.colors;
+        self.css = css;
         self.colors = colors;
         changed
     }
 }
 
 #[test]
-fn hikari_palette() {
+fn css_palette() {
     let p = Palette::parse(
         "@define-color accent_color #e7ad58;\n@define-color view_bg_color #0e0b09;\n@define-color borders #oops;",
     );
     assert_eq!(p.accent, Color::RGB(231, 173, 88));
     assert_eq!(p.background, Color::RGB(14, 11, 9));
     assert_eq!(p.line, Palette::parse("").line);
+}
+
+#[test]
+fn reloads_on_new_content() {
+    let path = env::temp_dir().join(format!("rune-colors-{}.css", std::process::id()));
+    let mut theme = Theme::new();
+    theme.path = Some(path.clone());
+    let mut load = |color: &str| {
+        fs::write(&path, format!("@define-color accent_color {color};")).unwrap();
+        let file = fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(std::time::UNIX_EPOCH).unwrap();
+        theme.next = Instant::now();
+        theme.refresh()
+    };
+    assert!(load("#010203"));
+    assert!(!load("#010203"));
+    assert!(load("#040506"));
+    fs::remove_file(path).unwrap();
 }

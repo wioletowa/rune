@@ -15,8 +15,8 @@ finish-args:
   - --filesystem=xdg-videos:ro
   - --filesystem=xdg-music:ro
   - --filesystem=xdg-download:ro
-  # Colors from hikari-colors.css.
-  - --filesystem=xdg-config/gtk-4.0:ro
+  # Colors from rune/colors.css.
+  - --filesystem=xdg-config/rune:ro
   # The default path without nvidia-vaapi-driver. GStreamer rejects that driver,
   # but loading it delays the first video by half a second.
   - --env=LIBVA_DRIVERS_PATH=/usr/lib/x86_64-linux-gnu/dri:/usr/lib/x86_64-linux-gnu/dri/intel-vaapi-driver:/usr/lib/x86_64-linux-gnu/GL/lib/dri

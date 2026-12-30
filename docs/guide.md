@@ -112,7 +112,42 @@ RUNE_TEST_AUDIO=track.mp3 RUNE_EXPECT_COVER=1 cargo test --release audio_cover -
 
 ## Цвета
 
-RUNE читает `$XDG_CONFIG_HOME/gtk-4.0/hikari-colors.css` (обычно `~/.config/gtk-4.0/hikari-colors.css`) напрямую, без GTK. Раз в секунду проверяет время изменения файла. Для другого файла задай `RUNE_COLORS=/путь/к/палитре.css`. Поддерживаются строки `@define-color имя #RRGGBB;` для `view_bg_color`, `window_bg_color`, `window_fg_color`, `accent_color`, `accent_bg_color` и `borders`. При отсутствии файла используется встроенная палитра.
+У RUNE своя палитра. По умолчанию используется встроенная. Её можно заменить файлом `$XDG_CONFIG_HOME/rune/colors.css` (обычно `~/.config/rune/colors.css`). Раз в секунду RUNE перечитывает файл. Для другого файла задай `RUNE_COLORS=/путь/к/палитре.css`. Поддерживаются строки `@define-color имя #RRGGBB;` для `view_bg_color`, `window_bg_color`, `window_fg_color`, `accent_color`, `accent_bg_color` и `borders`.
+
+### Matugen
+
+Скопируй шаблон из корня проекта:
+
+```bash
+install -Dm644 matugen/rune-colors.css ~/.config/matugen/templates/rune-colors.css
+```
+
+Добавь в `~/.config/matugen/config.toml`:
+
+```toml
+[templates.rune]
+input_path = '~/.config/matugen/templates/rune-colors.css'
+output_path = '~/.config/rune/colors.css'
+```
+
+После следующего запуска matugen RUNE подхватит цвета без перезапуска. Для Flatpak перезапусти RUNE после первого создания папки `~/.config/rune`.
+
+### Matugen в Home Manager
+
+Для модуля `programs.matugen` из flake matugen. `inputs.rune` указывает на `github:wioletowa/rune`:
+
+```nix
+{ config, inputs, ... }:
+{
+  programs.matugen.templates.rune = {
+    input_path = "${inputs.rune}/matugen/rune-colors.css";
+    output_path = "$HOME/.config/rune/colors.css";
+  };
+
+  home.file.".config/rune/colors.css".source =
+    "${config.programs.matugen.theme.files}/.config/rune/colors.css";
+}
+```
 
 ## Изображения
 
