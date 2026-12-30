@@ -12,6 +12,7 @@
 
 ## Возможности
 
+- [Текст, код, HTML, PDF, содержимое архивов и папок](docs/guide.md#документы-и-папки)
 - Изображения с масштабированием и панелью сведений по клавише I
 - Видео и аудио, встроенные обложки, очередь файлов
 - Выбор звуковой дорожки и субтитров, скорость от 0,5× до 2×
@@ -36,7 +37,7 @@ nix profile install github:wioletowa/rune
 ## Сборка на Arch Linux
 
 ```sh
-sudo pacman -S --needed rust pkgconf wayland sdl3 dav1d gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad gst-plugins-ugly gst-libav ttf-dejavu
+sudo pacman -S --needed rust pkgconf wayland sdl3 dav1d gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad gst-plugins-ugly gst-libav ttf-dejavu poppler libarchive coreutils
 git clone https://github.com/wioletowa/rune
 cd rune
 cargo build --release --locked
@@ -45,7 +46,7 @@ cargo build --release --locked
 
 ## Предпросмотр в Nautilus
 
-Для локальных изображений, видео и аудио RUNE можно назначить обработчиком пробела вместо Sushi. При установке через Nix сервис уже включён. Для ручной сборки в корне проекта выполните `./preview.sh enable`. Для возврата к системному обработчику выполните `./preview.sh disable`. [Устройство и ограничения режима](docs/guide.md#предпросмотр-в-nautilus).
+Для локальных файлов и папок RUNE можно назначить обработчиком пробела вместо Sushi. При установке через Nix сервис уже включён. Для ручной сборки в корне проекта выполните `./preview.sh enable`. Для возврата к системному обработчику выполните `./preview.sh disable`. [Устройство и ограничения режима](docs/guide.md#предпросмотр-в-nautilus).
 
 ## Клавиши
 

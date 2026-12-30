@@ -86,7 +86,7 @@ impl Picture {
     }
 }
 
-fn date(t: SystemTime) -> Option<String> {
+pub fn date(t: SystemTime) -> Option<String> {
     let seconds = t.duration_since(SystemTime::UNIX_EPOCH).ok()?.as_secs();
     gio::glib::DateTime::from_unix_local(seconds as i64)
         .ok()?

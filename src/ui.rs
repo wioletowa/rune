@@ -276,7 +276,7 @@ impl<'a> Ui<'a> {
         self.drawn != (self.hovered(), self.bar_visible(height, drag))
     }
     pub fn animating(&self, p: &Player) -> bool {
-        if p.hover {
+        if p.hover || p.document.is_some() {
             return false;
         }
         if p.picture.is_some() {
@@ -468,6 +468,11 @@ impl<'a> Ui<'a> {
                 18,
                 self.theme.colors.ink,
             )?;
+            self.present(c, h, p.drag);
+            return Ok(());
+        }
+        if let Some(doc) = &p.document {
+            self.draw_document(c, doc, &p.name(), w, h)?;
             self.present(c, h, p.drag);
             return Ok(());
         }

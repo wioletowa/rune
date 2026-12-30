@@ -171,33 +171,38 @@ fn toggle_and_replace() {
     assert!(s.uri.is_none() && s.pending.is_none());
 }
 
-pub fn media_path(uri: &str) -> Option<std::path::PathBuf> {
+pub fn launch_default(path: &std::path::Path) -> Result<()> {
+    let uri = glib::filename_to_uri(path, None)?;
+    gio::AppInfo::launch_default_for_uri(&uri, None::<&gio::AppLaunchContext>)?;
+    Ok(())
+}
+
+pub fn local_path(uri: &str) -> Option<std::path::PathBuf> {
     let (path, host) = glib::filename_from_uri(uri).ok()?;
     if host.is_some_and(|h| !h.eq_ignore_ascii_case("localhost")) {
         return None;
     }
-    ((crate::queue::is_media(&path) || crate::picture::supported(&path)) && path.is_file())
-        .then_some(path)
+    Some(path)
 }
 
 #[test]
-fn local_media_only() -> Result<()> {
+fn local_files_and_folders() -> Result<()> {
     let dir = tempfile::tempdir()?;
     for (name, accepted) in [
         ("a b.WAV", true),
         ("клип.webm", true),
         ("image.png", true),
-        ("file.pdf", false),
+        ("file.pdf", true),
     ] {
         let path = dir.path().join(name);
         std::fs::write(&path, [])?;
         let uri = glib::filename_to_uri(&path, None)?;
-        assert_eq!(media_path(&uri), accepted.then_some(path));
-        assert!(media_path(&uri.replace("file:///", "file://remote/")).is_none());
+        assert_eq!(local_path(&uri), accepted.then_some(path));
+        assert!(local_path(&uri.replace("file:///", "file://remote/")).is_none());
     }
     let folder = dir.path().join("folder.mp4");
     std::fs::create_dir(&folder)?;
-    assert!(media_path(&glib::filename_to_uri(folder, None)?).is_none());
+    assert!(local_path(&glib::filename_to_uri(folder, None)?).is_some());
     Ok(())
 }
 
@@ -207,6 +212,7 @@ fn local_media_only() -> Result<()> {
 pub struct Sizing {
     pending: Option<(std::time::Instant, String)>,
     waiting: bool,
+    mapped: bool,
 }
 
 impl Sizing {
@@ -252,7 +258,14 @@ impl Sizing {
             } else {
                 None
             };
-            let size = if let Some(source) = source {
+            let size = if player.document.is_some() {
+                let (w, h) = window
+                    .get_display()
+                    .and_then(|d| d.get_usable_bounds())
+                    .map(|r| (r.width(), r.height()))
+                    .unwrap_or((1280, 800));
+                ((w * 3 / 4).min(860), (h * 3 / 4).min(800))
+            } else if let Some(source) = source {
                 let screen = window
                     .get_display()
                     .and_then(|d| d.get_usable_bounds())
@@ -266,12 +279,24 @@ impl Sizing {
             } else {
                 (440, 128)
             };
+            // Wayland compositors may keep the top-left corner fixed on resize.
+            // Remap only when the loading view or the previous file changed size,
+            // so the compositor places the finished preview at its new center.
+            if self.mapped && window.size() != size {
+                if !window.hide() {
+                    return Err(sdl3::get_error().into());
+                }
+                self.mapped = false;
+            }
             window.set_size(size.0, size.1)?;
         }
-        if let Some((_, token)) = self.pending.take() {
+        if !self.mapped {
             if !window.show() {
                 return Err(sdl3::get_error().into());
             }
+            self.mapped = true;
+        }
+        if let Some((_, token)) = self.pending.take() {
             crate::wayland::activate(window, token);
         }
         Ok(true)

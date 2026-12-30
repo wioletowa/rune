@@ -10,4 +10,4 @@ Icon=io.github.wioletowa.rune
 Terminal=false
 Categories=AudioVideo;Player;Video;Audio;
 StartupWMClass=io.github.wioletowa.rune
-MimeType=video/mp4;video/webm;video/x-matroska;video/quicktime;video/x-msvideo;video/mpeg;audio/mpeg;audio/flac;audio/ogg;audio/mp4;audio/x-wav;image/jpeg;image/png;image/webp;image/bmp;image/gif;image/tiff;image/vnd.microsoft.icon;image/x-icon;
+MimeType=video/mp4;video/webm;video/x-matroska;video/quicktime;video/x-msvideo;video/mpeg;audio/mpeg;audio/flac;audio/ogg;audio/mp4;audio/x-wav;image/jpeg;image/png;image/webp;image/bmp;image/gif;image/tiff;image/vnd.microsoft.icon;image/x-icon;text/html;application/xhtml+xml;text/plain;text/markdown;text/csv;text/x-python;text/x-csrc;text/x-c++src;text/x-rust;text/x-shellscript;application/json;application/xml;application/pdf;application/zip;application/x-7z-compressed;application/vnd.rar;application/x-tar;application/x-compressed-tar;application/x-xz-compressed-tar;application/x-zstd-compressed-tar;inode/directory;

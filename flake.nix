@@ -61,6 +61,7 @@
               install -Dm644 LICENSE "$out/share/licenses/rune/LICENSE"
               wrapProgram "$out/bin/rune" \
                 --set-default RUNE_FONT "$(find ${pkgs.dejavu_fonts}/share/fonts -name DejaVuSansMono.ttf -print -quit)" \
+                --prefix PATH : "${lib.makeBinPath [ pkgs.coreutils pkgs.poppler-utils pkgs.libarchive ]}" \
                 --prefix GST_PLUGIN_PATH_1_0 : "${lib.makeSearchPathOutput "lib" "lib/gstreamer-1.0" plugins}"
             '';
 

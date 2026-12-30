@@ -1,3 +1,4 @@
+mod document;
 mod media;
 mod mpris;
 mod picture;
@@ -31,6 +32,8 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Action {
+    LaunchDefault,
+    Expand,
     Info,
     Open,
     Play,
@@ -70,6 +73,7 @@ struct Player {
     index: usize,
     media: Option<Media>,
     picture: Option<picture::Picture>,
+    document: Option<document::Document>,
     volume: f64,
     mute: bool,
     full: bool,
@@ -153,7 +157,13 @@ impl Player {
         self.error.clear();
         self.media = None;
         self.picture = None;
-        if picture::supported(&self.files[index]) {
+        self.document = None;
+        let path = &self.files[index];
+        if path.is_dir() || (!picture::supported(path) && !queue::is_media(path)) {
+            self.document = Some(document::Document::new(path));
+            return;
+        }
+        if picture::supported(path) {
             self.picture = Some(picture::Picture::new(&self.files[index]));
             return;
         }
@@ -388,7 +398,10 @@ fn play(service: Option<&preview::Preview>, args: Vec<PathBuf>) -> Result<()> {
                 .as_millis()
                 .clamp(1, 6) as u32
         } else {
-            if preview || p.picture.as_ref().is_some_and(picture::Picture::loading) {
+            if preview
+                || p.document.as_ref().is_some_and(document::Document::loading)
+                || p.picture.as_ref().is_some_and(picture::Picture::loading)
+            {
                 16
             } else {
                 100
@@ -404,13 +417,15 @@ fn play(service: Option<&preview::Preview>, args: Vec<PathBuf>) -> Result<()> {
                 preview::Request::Show { uri, token } => {
                     p.media = None;
                     p.picture = None;
+                    p.document = None;
+                    ui.picture = None;
                     p.files.clear();
                     p.menu = None;
                     p.drag = false;
                     frame = None;
                     redraw = true;
                     sizing.start(token);
-                    if let Some(path) = preview::media_path(&uri) {
+                    if let Some(path) = preview::local_path(&uri) {
                         p.files.push(path);
                         load = Some((0, false));
                     } else {
@@ -451,6 +466,11 @@ fn play(service: Option<&preview::Preview>, args: Vec<PathBuf>) -> Result<()> {
                     ..
                 } => Some(Quit),
                 Event::KeyDown {
+                    keycode: Some(K::Return | K::KpEnter | K::Return2),
+                    repeat: false,
+                    ..
+                } if preview => Some(LaunchDefault),
+                Event::KeyDown {
                     keycode: Some(K::Escape),
                     ..
                 } if p.menu.is_some() => Some(Close),
@@ -459,8 +479,41 @@ fn play(service: Option<&preview::Preview>, args: Vec<PathBuf>) -> Result<()> {
                     keymod,
                     repeat,
                     ..
-                } if !repeat || matches!(k, K::Left | K::Right | K::Up | K::Down) => {
-                    if let Some(pic) = p.picture.as_mut() {
+                } if !repeat
+                    || matches!(
+                        k,
+                        K::Left | K::Right | K::Up | K::Down | K::PageUp | K::PageDown
+                    ) =>
+                {
+                    if let Some(doc) = p.document.as_mut() {
+                        let h = canvas.window().size().1;
+                        let step = if doc.content.pages > 0 {
+                            1
+                        } else {
+                            document::Document::rows(h) as isize
+                        };
+                        match k {
+                            K::PageDown | K::PageUp => {
+                                doc.navigate(if k == K::PageDown { step } else { -step }, h);
+                                None
+                            }
+                            K::Up | K::Down if !preview => {
+                                doc.navigate(if k == K::Down { 1 } else { -1 }, h);
+                                None
+                            }
+                            K::Up => Some(Select(2)),
+                            K::Down => Some(Select(3)),
+                            K::Left | K::P => Some(Prev),
+                            K::Right | K::N => Some(Next),
+                            K::Space if preview => Some(Quit),
+                            K::Escape if !preview && p.full => Some(Full),
+                            K::Escape | K::Q => Some(Quit),
+                            K::O if !preview => Some(Open),
+                            K::Return if !preview && p.files[p.index].is_dir() => Some(Expand),
+                            K::F | K::F11 => Some(Full),
+                            _ => None,
+                        }
+                    } else if let Some(pic) = p.picture.as_mut() {
                         match k {
                             K::I if !preview => Some(Info),
                             K::Escape if pic.info => Some(Info),
@@ -496,6 +549,19 @@ fn play(service: Option<&preview::Preview>, args: Vec<PathBuf>) -> Result<()> {
                 }
                 // Sideways scrolling.
                 Event::MouseWheel { y: 0., .. } => None,
+                Event::MouseWheel { y, .. } if p.document.is_some() => {
+                    let doc = p.document.as_mut().unwrap();
+                    let delta = wheel_rows(&mut wheel, -y);
+                    doc.navigate(
+                        if doc.content.pages > 0 {
+                            delta.signum()
+                        } else {
+                            delta * 3
+                        },
+                        canvas.window().size().1,
+                    );
+                    None
+                }
                 Event::MouseWheel { y, .. } if p.picture.is_some() => {
                     let pic = p.picture.as_mut().unwrap();
                     let (w, h) = canvas.window().size();
@@ -626,13 +692,39 @@ fn play(service: Option<&preview::Preview>, args: Vec<PathBuf>) -> Result<()> {
                         service.select(direction)?;
                     }
                 }
+                LaunchDefault => {
+                    let Some(path) = p.files.first() else {
+                        continue;
+                    };
+                    match preview::launch_default(path) {
+                        Ok(()) => return Ok(()),
+                        Err(e) => {
+                            use sdl3::messagebox::{MessageBoxFlag, show_simple_message_box};
+                            if show_simple_message_box(
+                                MessageBoxFlag::ERROR,
+                                "RUNE",
+                                &format!("Не удалось открыть файл в приложении по умолчанию.\n{e}"),
+                                canvas.window(),
+                            )
+                            .is_err()
+                            {
+                                eprintln!("{}: {e}", path.display());
+                            }
+                        }
+                    }
+                }
+                Expand => {
+                    scan += 1;
+                    let (tx, id, path) = (found_tx.clone(), scan, p.files[p.index].clone());
+                    std::thread::spawn(move || tx.send((id, queue::expand(vec![path]))));
+                }
                 Info => {
                     if let Some(pic) = &mut p.picture {
                         pic.info = !pic.info;
                         pic.scroll = 0.;
                     }
                 }
-                Play | Screen | Resume if p.picture.is_some() => {}
+                Play | Screen | Resume if p.picture.is_some() || p.document.is_some() => {}
                 Raise => {
                     canvas.window_mut().raise();
                 }
@@ -786,7 +878,7 @@ fn play(service: Option<&preview::Preview>, args: Vec<PathBuf>) -> Result<()> {
                 continue;
             }
             scan += 1;
-            if paths.len() > 1 || paths[0].is_dir() {
+            if paths.len() > 1 && paths.iter().any(|path| path.is_dir()) {
                 // A large folder must not freeze the window.
                 let (tx, scan) = (found_tx.clone(), scan);
                 std::thread::spawn(move || tx.send((scan, queue::expand(paths))));
@@ -803,6 +895,9 @@ fn play(service: Option<&preview::Preview>, args: Vec<PathBuf>) -> Result<()> {
             if !paths.is_empty() {
                 p.files = paths;
                 load = Some((0, false));
+            } else if let Some(doc) = &mut p.document {
+                doc.content.label = "Нет медиафайлов".into();
+                redraw = true;
             } else if p.media.is_none() {
                 p.error = "! no media files found".into();
                 redraw = true;
@@ -815,6 +910,8 @@ fn play(service: Option<&preview::Preview>, args: Vec<PathBuf>) -> Result<()> {
         if let Some((i, back)) = load {
             interval = Duration::from_millis(16);
             frame = None;
+            ui.picture = None;
+            wheel = 0.;
             p.load(i, back);
             redraw = true;
         }
@@ -876,7 +973,20 @@ fn play(service: Option<&preview::Preview>, args: Vec<PathBuf>) -> Result<()> {
                 }
             }
         }
-        if p.picture.as_ref().is_none_or(|pic| pic.details.is_none()) {
+        if let Some(doc) = &mut p.document {
+            if let Some(mut content) = doc.poll() {
+                ui.picture = None;
+                if let Some(pixels) = content.pixels.take()
+                    && let Err(e) = ui.upload_picture(&pixels)
+                {
+                    content.text = e.to_string();
+                }
+                doc.content = content;
+                redraw = true;
+            }
+            let (w, h) = canvas.window().size();
+            doc.layout(w, h);
+        } else if p.picture.as_ref().is_none_or(|pic| pic.details.is_none()) {
             ui.picture = None;
         }
         if p.media.is_none() {

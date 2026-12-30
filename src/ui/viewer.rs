@@ -280,3 +280,54 @@ impl Ui<'_> {
         fraction(self.mouse.0 - left + 18., w - left + 18.)
     }
 }
+
+impl Ui<'_> {
+    pub(super) fn draw_document(
+        &mut self,
+        c: &mut WindowCanvas,
+        doc: &crate::document::Document,
+        name: &str,
+        w: f32,
+        h: f32,
+    ) -> Result<()> {
+        let colors = self.theme.colors;
+        let label = if doc.loading() {
+            "Загрузка…"
+        } else {
+            &doc.content.label
+        };
+        let label = clip(label, w * 0.42, 14);
+        let x = w - 20. - step(14) * label.chars().count() as f32;
+        rect(c, FRect::new(0., 0., w, 44.), colors.panel)?;
+        self.text(c, (18., 22.), &clip(name, x - 36., 16), 16, colors.ink)?;
+        self.text(c, (x, 22.), &label, 14, colors.accent)?;
+        if let Some(texture) = &self.picture
+            && doc.content.pages > 0
+        {
+            let q = texture.query();
+            let ratio = ((w - 16.) / q.width as f32).min((h - 60.) / q.height as f32);
+            let (dw, dh) = (q.width as f32 * ratio, q.height as f32 * ratio);
+            c.copy(
+                texture,
+                None,
+                FRect::new((w - dw) * 0.5, (h + 44. - dh) * 0.5, dw, dh),
+            )?;
+            return Ok(());
+        }
+        let count = crate::document::Document::rows(h as u32);
+        for (i, (number, line)) in doc.lines.iter().skip(doc.scroll).take(count).enumerate() {
+            let y = 68. + i as f32 * 22.;
+            if let Some(number) = number {
+                self.text(c, (12., y), &format!("{number:>5}"), 12, colors.dim)?;
+            }
+            self.text(c, (64., y), line, 15, colors.ink)?;
+        }
+        if doc.lines.len() > count {
+            let range = h - 54.;
+            let thumb = (range * count as f32 / doc.lines.len() as f32).max(16.);
+            let top = 49. + (range - thumb) * doc.scroll as f32 / (doc.lines.len() - count) as f32;
+            rounded(c, FRect::new(w - 9., top, 4., thumb), 2., colors.dim)?;
+        }
+        Ok(())
+    }
+}
