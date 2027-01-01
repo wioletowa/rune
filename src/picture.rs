@@ -1,12 +1,15 @@
-//! Still images are decoded off the SDL thread. A change of selection drops
+//! Images are decoded off the SDL thread. A change of selection drops
 //! the old receiver, so stale results never replace the current picture.
 use crate::Result;
-use image::{ImageDecoder, ImageReader, RgbaImage};
+use image::{
+    AnimationDecoder, ImageDecoder, ImageReader, RgbaImage, codecs::gif::GifDecoder,
+    metadata::LoopCount,
+};
 use std::{
-    io::Read,
+    io::{BufReader, Read, Seek},
     path::{Path, PathBuf},
     sync::{LazyLock, mpsc},
-    time::SystemTime,
+    time::{Duration, Instant, SystemTime},
 };
 
 pub fn supported(path: &Path) -> bool {
@@ -25,14 +28,27 @@ pub struct Details {
     pub rows: Vec<(&'static str, String)>,
 }
 
-type Decoded = std::result::Result<(Details, RgbaImage), String>;
+struct DisplayFrame {
+    details: Option<Details>,
+    pixels: RgbaImage,
+    delay: Option<Duration>,
+}
+type Decoded = std::result::Result<DisplayFrame, String>;
 type Job = (PathBuf, mpsc::Sender<Decoded>);
 static WORKER: LazyLock<mpsc::Sender<Job>> = LazyLock::new(|| {
     let (tx, rx) = mpsc::channel::<Job>();
     std::thread::spawn(move || {
         while let Ok(first) = rx.recv() {
             let (path, reply) = rx.try_iter().last().unwrap_or(first);
-            let _ = reply.send(decode(&path).map_err(|e| e.to_string()));
+            let _ = reply.send(
+                decode(&path)
+                    .map(|(details, pixels)| DisplayFrame {
+                        details: Some(details),
+                        pixels,
+                        delay: None,
+                    })
+                    .map_err(|e| e.to_string()),
+            );
         }
     });
     tx
@@ -40,6 +56,7 @@ static WORKER: LazyLock<mpsc::Sender<Job>> = LazyLock::new(|| {
 
 pub struct Picture {
     pending: Option<mpsc::Receiver<Decoded>>,
+    next: Option<Instant>,
     pub details: Option<Details>,
     pub info: bool,
     pub zoom: f32,
@@ -50,10 +67,26 @@ pub struct Picture {
 
 impl Picture {
     pub fn new(path: &Path) -> Self {
-        let (tx, rx) = mpsc::channel();
-        let _ = WORKER.send((path.into(), tx));
+        let rx = if path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("gif"))
+        {
+            let (tx, rx) = mpsc::sync_channel(1);
+            let path = path.to_owned();
+            std::thread::spawn(move || {
+                if let Err(e) = stream_gif(&path, &tx) {
+                    let _ = tx.send(Err(e.to_string()));
+                }
+            });
+            rx
+        } else {
+            let (tx, rx) = mpsc::channel();
+            let _ = WORKER.send((path.into(), tx));
+            rx
+        };
         Self {
             pending: Some(rx),
+            next: None,
             details: None,
             info: false,
             zoom: 1.,
@@ -66,18 +99,45 @@ impl Picture {
         let Some(rx) = &self.pending else {
             return Ok(None);
         };
+        let now = Instant::now();
+        if self.next.is_some_and(|due| due > now) {
+            return Ok(None);
+        }
         let result = match rx.try_recv() {
             Ok(result) => result,
             Err(mpsc::TryRecvError::Empty) => return Ok(None),
+            Err(_) if self.details.is_some() => {
+                self.pending = None;
+                self.next = None;
+                return Ok(None);
+            }
             Err(_) => Err("Image decoder unavailable".into()),
         };
-        self.pending = None;
-        let (details, pixels) = result?;
-        self.details = Some(details);
-        Ok(Some(pixels))
+        let frame = result.inspect_err(|_| {
+            self.pending = None;
+            self.next = None;
+        })?;
+        if let Some(details) = frame.details {
+            self.details = Some(details);
+        }
+        if let Some(delay) = frame.delay {
+            // Stay on the GIF clock, but don't rush through frames after a stall.
+            let due = self.next.unwrap_or(now) + delay;
+            self.next = Some(if due <= now { now + delay } else { due });
+        } else {
+            self.pending = None;
+        }
+        Ok(Some(frame.pixels))
     }
     pub fn loading(&self) -> bool {
-        self.pending.is_some()
+        self.pending.is_some() && self.details.is_none()
+    }
+    pub fn wait_ms(&self) -> Option<u32> {
+        self.next.map(|due| {
+            due.saturating_duration_since(Instant::now())
+                .as_millis()
+                .max(1) as u32
+        })
     }
     pub fn reset(&mut self) {
         self.zoom = 1.;
@@ -167,6 +227,81 @@ fn decode(path: &Path) -> Result<(Details, RgbaImage)> {
         pixels = pixels.thumbnail(8192, 8192);
     }
     let pixels = pixels.into_rgba8();
+    let info = details(path, &file, format, size, &pixels)?;
+    Ok((info, pixels))
+}
+
+fn stream_gif(path: &Path, tx: &mpsc::SyncSender<Decoded>) -> Result<()> {
+    let file = path.metadata()?;
+    if !file.is_file() {
+        return Err("Expected an image file".into());
+    }
+    let mut reader = BufReader::new(std::fs::File::open(path)?);
+    let mut pass = 0u64;
+    loop {
+        let decoder = GifDecoder::new(&mut reader)?;
+        let size = decoder.dimensions();
+        if size.0 == 0 || size.1 == 0 || u64::from(size.0) * u64::from(size.1) > 64_000_000 {
+            return Err("Image exceeds the preview limit".into());
+        }
+        let loops = decoder.loop_count();
+        let mut count = 0;
+        // The image decoder composites partial frames and applies GIF disposal.
+        for frame in decoder.into_frames() {
+            let frame = frame?;
+            let delay = Duration::from(frame.delay());
+            let delay = if delay < Duration::from_millis(20) {
+                Duration::from_millis(100)
+            } else {
+                delay
+            };
+            let mut pixels = frame.into_buffer();
+            if size.0.max(size.1) > 8192 {
+                pixels = image::DynamicImage::ImageRgba8(pixels)
+                    .thumbnail(8192, 8192)
+                    .into_rgba8();
+            }
+            let details = if pass == 0 && count == 0 {
+                Some(details(
+                    path,
+                    &file,
+                    image::ImageFormat::Gif,
+                    size,
+                    &pixels,
+                )?)
+            } else {
+                None
+            };
+            if tx
+                .send(Ok(DisplayFrame {
+                    details,
+                    pixels,
+                    delay: Some(delay),
+                }))
+                .is_err()
+            {
+                return Ok(());
+            }
+            count += 1;
+        }
+        if count == 0 {
+            return Err("GIF has no frames".into());
+        }
+        pass += 1;
+        if count == 1 || matches!(loops,LoopCount::Finite(n) if pass>u64::from(n.get())) {
+            return Ok(());
+        }
+        reader.rewind()?;
+    }
+}
+
+fn details(
+    path: &Path,
+    file: &std::fs::Metadata,
+    format: image::ImageFormat,
+    size: (u32, u32),
+    pixels: &RgbaImage,
+) -> Result<Details> {
     let alpha = if pixels.pixels().any(|p| p[3] != 255) {
         ", прозрачность"
     } else {
@@ -212,7 +347,7 @@ fn decode(path: &Path) -> Result<(Details, RgbaImage)> {
             rows.push((label, s));
         }
     }
-    Ok((Details { size, rows }, pixels))
+    Ok(Details { size, rows })
 }
 
 impl Picture {

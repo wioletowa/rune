@@ -407,6 +407,11 @@ fn play(service: Option<&preview::Preview>, args: Vec<PathBuf>) -> Result<()> {
                 100
             }
         };
+        let wait = p
+            .picture
+            .as_ref()
+            .and_then(picture::Picture::wait_ms)
+            .map_or(wait, |ms| wait.min(ms));
         let first = events.wait_event_timeout(wait);
         let mut clock_updated = false;
         let mut load = None;
@@ -1310,6 +1315,51 @@ fn picture_controls() -> Result<()> {
         assert!(ui.hit() == if preview { None } else { Some(Action::Quit) });
         ui.mouse = (400., 530.);
         assert!(ui.hit().is_none());
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "set RUNE_TEST_GIF and RUNE_GIF_FRAMES for a looping animation"]
+fn gif_playback() -> Result<()> {
+    sdl3::hint::set("SDL_VIDEO_DRIVER", "dummy");
+    let sdl = sdl3::init()?;
+    let mut canvas = sdl.video()?.window("test", 960, 432).build()?.into_canvas();
+    let creator = canvas.texture_creator();
+    let mut ui = ui::Ui::new(&creator)?;
+    let count = std::env::var("RUNE_GIF_FRAMES")?.parse::<usize>()?;
+    let mut p = Player {
+        files: vec![std::env::var("RUNE_TEST_GIF")?.into()],
+        ..Default::default()
+    };
+    for preview in [true, false] {
+        p.preview = preview;
+        p.load(0, false);
+        let start = Instant::now();
+        let mut first = None;
+        let mut changed = false;
+        for i in 0..=count {
+            let pic = p.picture.as_mut().unwrap();
+            let pixels = loop {
+                if let Some(frame) = pic.poll()? {
+                    break frame;
+                }
+                assert!(start.elapsed() < Duration::from_secs(60));
+                std::thread::sleep(Duration::from_millis(pic.wait_ms().unwrap_or(1) as u64));
+            };
+            assert!(!pic.loading());
+            ui.upload_picture(&pixels)?;
+            ui.draw(&mut canvas, &p, None)?;
+            if i == 0 {
+                first = Some(pixels);
+            } else if i == count {
+                assert!(first.as_ref() == Some(&pixels));
+            } else {
+                changed |= first.as_ref() != Some(&pixels);
+            }
+        }
+        assert!(changed);
+        eprintln!("preview={preview}: {count} frames in {:?}", start.elapsed());
     }
     Ok(())
 }

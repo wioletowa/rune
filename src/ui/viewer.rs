@@ -20,9 +20,16 @@ fn rounded(c: &mut WindowCanvas, r: FRect, radius: f32, color: Color) -> Result<
 impl Ui<'_> {
     pub fn upload_picture(&mut self, pixels: &image::RgbaImage) -> Result<()> {
         let (w, h) = pixels.dimensions();
+        if let Some(texture) = &mut self.picture {
+            let size = texture.query();
+            if (size.width, size.height) == (w, h) {
+                texture.update(None, pixels.as_raw(), w as usize * 4)?;
+                return Ok(());
+            }
+        }
         let mut texture = self
             .creator
-            .create_texture_static(PixelFormat::RGBA32, w, h)?;
+            .create_texture_streaming(PixelFormat::RGBA32, w, h)?;
         texture.update(None, pixels.as_raw(), w as usize * 4)?;
         texture.set_blend_mode(BlendMode::Blend);
         self.picture = Some(texture);
